@@ -1,0 +1,52 @@
+package com.john3.ocr.parser.support;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class FieldUtilsTest {
+
+    @Test
+    void normalizesFullWidthAndSpaces() {
+        assertEquals("名称:张三", FieldUtils.norm(" 名 称 ： 张 三 "));
+        assertEquals("91330106MA2ABCDE0D", FieldUtils.norm("91330106MA2ABCDE0D"));
+    }
+
+    @Test
+    void validatesCreditCode() {
+        assertTrue(FieldUtils.isValidCreditCode("91330106MA2ABCDE0D"));
+        assertFalse(FieldUtils.isValidCreditCode("91330106MA2ABCDE0X"));
+        assertFalse(FieldUtils.isValidCreditCode("12345"));
+    }
+
+    @Test
+    void validatesIdCard() {
+        assertTrue(FieldUtils.isValidIdCard("110101199003071233"));
+        assertFalse(FieldUtils.isValidIdCard("110101199003071234"));
+        assertTrue(FieldUtils.isValidIdCard("11010119900307123x"));
+    }
+
+    @Test
+    void validatesLuhn() {
+        assertTrue(FieldUtils.luhnCheck("6222020000000007"));
+        assertFalse(FieldUtils.luhnCheck("6222020000000008"));
+        assertEquals("6222020000000007", FieldUtils.findBankCardNumber("卡号 6222 0200 0000 0007"));
+    }
+
+    @Test
+    void normalizesDateAndAmount() {
+        assertEquals("2020-01-01", FieldUtils.normalizeDate("2020年1月1日"));
+        assertEquals("2026-10-01", FieldUtils.normalizeDate("2026.10.01"));
+        assertEquals(1130.0, FieldUtils.normalizeAmount("¥1,130.00 元"), 0.001);
+        assertEquals(1000.0, FieldUtils.normalizeAmount("人民币 1,000.00"), 0.001);
+    }
+
+    @Test
+    void validatesPlate() {
+        assertTrue(FieldUtils.isValidPlate("京A12345"));
+        assertTrue(FieldUtils.isValidPlate("浙A1234D"));
+        assertFalse(FieldUtils.isValidPlate("AB12345"));
+    }
+}

@@ -1,0 +1,91 @@
+package com.john3.ocr.engine;
+
+import com.john3.ocr.common.ErrorCode;
+import com.john3.ocr.common.OcrException;
+import com.john3.ocr.config.OcrProperties;
+import com.john3.ocr.model.OcrImage;
+import com.john3.ocr.model.RawOcrResult;
+import com.john3.ocr.model.SealResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 引擎路由：按配置选择主引擎，失败时按 fallback 顺序降级，并记录告警。
+ * 上层只看到一次调用，不感知降级过程。
+ */
+@Component
+public class EngineRouter {
+
+    private static final Logger log = LoggerFactory.getLogger(EngineRouter.class);
+
+    private final Map<String, OcrEngine> engines = new LinkedHashMap<>();
+    private final List<String> candidates = new ArrayList<>();
+    private final String primaryName;
+
+    public EngineRouter(List<OcrEngine> engineBeans, OcrProperties properties) {
+        for (OcrEngine engine : engineBeans) {
+            engines.put(engine.name(), engine);
+        }
+        this.primaryName = properties.getEngine().getPrimary();
+
+        Set<String> ordered = new LinkedHashSet<>();
+        ordered.add(primaryName);
+        ordered.addAll(properties.getEngine().getFallback());
+        ordered.addAll(engines.keySet());
+        for (String name : ordered) {
+            OcrEngine engine = engines.get(name);
+            if (engine != null && engine.available()) {
+                candidates.add(name);
+            }
+        }
+        log.info("识别引擎初始化: primary={}, available={}, candidates={}",
+                primaryName, engines.keySet(), candidates);
+    }
+
+    public RawOcrResult recognize(OcrImage image, EngineOptions options) {
+        List<String> warnings = new ArrayList<>();
+        for (int i = 0; i < candidates.size(); i++) {
+            String name = candidates.get(i);
+            try {
+                RawOcrResult result = engines.get(name).recognize(image, options);
+                if (i > 0) {
+                    warnings.add("主引擎 " + primaryName + " 不可用，本次已降级到 " + name);
+                }
+                result.getWarnings().addAll(0, warnings);
+                return result;
+            } catch (Exception ex) {
+                log.warn("引擎 {} 识别失败: {}", name, ex.getMessage());
+                warnings.add("引擎 " + name + " 调用失败: " + ex.getMessage());
+            }
+        }
+        throw new OcrException(ErrorCode.ENGINE_ERROR,
+                "所有识别引擎均不可用: " + String.join(" | ", warnings));
+    }
+
+    public List<SealResult> detectSeals(OcrImage image, EngineOptions options) {
+        for (String name : candidates) {
+            try {
+                return engines.get(name).detectSeals(image, options);
+            } catch (Exception ex) {
+                log.warn("引擎 {} 印章检测失败: {}", name, ex.getMessage());
+            }
+        }
+        return new ArrayList<>();
+    }
+
+    public String primaryName() {
+        return primaryName;
+    }
+
+    public Set<String> availableEngines() {
+        return new LinkedHashSet<>(candidates);
+    }
+}

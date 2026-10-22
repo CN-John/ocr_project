@@ -1,0 +1,56 @@
+server:
+  # 传统部署直接监听 8089；改端口用环境变量 SERVER_PORT
+  port: ${SERVER_PORT:8089}
+  shutdown: graceful
+
+spring:
+  application:
+    name: ocr-service
+  servlet:
+    multipart:
+      max-file-size: 30MB
+      max-request-size: 120MB
+      file-size-threshold: 0
+  mvc:
+    async:
+      request-timeout: 180000
+
+ocr:
+  engine:
+    # 主引擎；当前实现为 http（对接 PaddleOCR 边车），可插拔替换
+    primary: http
+    # 主引擎异常时按顺序降级的引擎名（为空表示不降级）
+    fallback: []
+    http:
+      base-url: ${OCR_ENGINE_HTTP_BASEURL:http://127.0.0.1:8100}
+      recognize-path: /v1/ocr
+      seal-path: /v1/seal
+      connect-timeout-ms: 3000
+      read-timeout-ms: 360000
+      api-key: ""
+  preprocess:
+    dpi: 200
+    max-pages: 20
+    max-edge: 2600
+    deskew: true
+    # 二值化仅对低质量扫描件有帮助，默认关闭以免影响彩色印章
+    binarize: false
+  limits:
+    max-file-bytes: 31457280
+    allowed-extensions: jpg,jpeg,png,bmp,tif,tiff,webp,pdf
+  security:
+    enabled: ${OCR_SECURITY_ENABLED:false}
+    api-keys: []
+  rate-limit:
+    enabled: true
+    permits-per-second: 20
+    burst: 40
+  task:
+    max-concurrent: 2
+    queue-capacity: 100
+    ttl-seconds: 1800
+
+logging:
+  level:
+    com.john3.ocr: INFO
+    org.apache.pdfbox: ERROR

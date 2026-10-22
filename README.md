@@ -1,0 +1,585 @@
+# 通用多类型文档 OCR 识别服务
+
+按《通用OCR识别服务设计文档》v1.0 实现的平台化 OCR 服务：**文件进、结构化数据出**，与具体业务系统解耦。
+
+核心原则：**识别通用、解析分型、结果开放**。
+
+## 1. 已实现能力
+
+| 设计文档章节 | 实现位置 | 状态 |
+|---|---|---|
+| §3 接入层（鉴权/限流/参数校验/类型路由） | `security/`、`controller/`、`service/OcrService` | ✅ |
+| §3 预处理层（PDF→图、多页切片、纠偏、缩放、二值化） | `preprocess/` | ✅ |
+| §3 识别层（文本+坐标+置信度） | `engine/` + `python-engine/` | ✅ |
+| §4.1 通用识别接口 | `POST /api/v1/ocr/recognize` | ✅ |
+| §4.2 统一返回 Schema | `dto/RecognizeResponse` | ✅ |
+| §4.3 auto 类型分类 | `classify/DocTypeClassifier` | ✅ 关键词+结构打分 |
+| §5.1 Parser 插件机制 | `parser/DocParser` + `ParserRegistry` | ✅ |
+| §5.2 Engine SPI | `engine/OcrEngine` + `EngineRouter` | ✅ 支持降级 |
+| §5.3 批量/异步/字段映射 | `/batch`、`/tasks`、`params.fieldMapping` | ✅ |
+| §2 11 种文档类型 | `parser/impl/` | ✅ 全部注册 |
+
+特殊能力（印章/车牌/表格）的**精度取决于引擎模型**：Java 侧已完成调用链、开关与字段解析，边车默认关闭表格/印章模型（见 §6），按需开启。
+
+## 2. 架构
+
+```
+调用方 ──multipart(file, docType, params)──► Spring Boot 平台
+                                             │
+                    ┌────────────────────────┼─────────────────────────┐
+                    ▼                        ▼                         ▼
+              接入层 鉴权/限流        预处理层 PDF→图/纠偏/缩放    类型解析层 Parser
+                                             │
+                                             ▼
+                                   EngineRouter（SPI + 降级）
+                                             │ HTTP
+                                             ▼
+                                  PaddleOCR 边车（PP-OCRv5）
+```
+
+- Java 服务不加载模型，只做编排与解析；引擎可替换为商业 OCR / VLM。
+- 多页 PDF 逐页识别后合并，单页失败只产生 `warnings`，不拖垮整次请求。
+
+## 3. 目录
+
+```
+src/main/java/com/john3/ocr/
+├── classify/        文档类型自动分类
+├── common/          统一响应、异常、requestId
+├── config/          配置绑定、拦截器注册
+├── controller/      对外接口
+├── dto/             请求参数、响应、异步任务
+├── engine/          OcrEngine SPI、HTTP 引擎、引擎路由
+├── model/           word/box/page/table/seal 通用模型
+├── parser/          DocParser SPI、注册表、版面模型、11 个 Parser
+├── preprocess/      PDF/图片预处理
+├── security/        API Key 鉴权、令牌桶限流
+└── service/         识别编排、异步任务
+python-engine/       PaddleOCR 边车（FastAPI）
+```
+
+## 4. 快速开始
+
+### 4.1 安装依赖并启动边车（真实引擎）
+
+推荐 Python 3.12（模型生态最稳；3.13 需 PaddlePaddle ≥ 3.3）：
+
+```bash
+cd python-engine
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt          # paddlepaddle + paddleocr + paddlex[ocr]
+```
+
+> `requirements.txt` 已包含 `paddlex[ocr]` 可选依赖（opencv / scikit-learn / scipy / tokenizers 等）。
+> 这是 **印章、表格识别（PP-StructureV3）** 的硬性前置；只装 `paddleocr` 主包会在 `OCR_ENABLE_SEAL=1` 或
+> `OCR_ENABLE_TABLE=1` 启动时报 `A dependency error occurred during pipeline creation`，务必用本文件的完整依赖安装。
+
+启动（Windows 用封装脚本，自动优先使用同目录 `.venv`；Linux/macOS 直接用 uvicorn）：
+
+```bat
+run.bat                                  # 真实 PaddleOCR，首次会下载模型；印章默认可用（color 策略）
+```
+
+```bash
+uvicorn app:app --host 0.0.0.0 --port 8100   # Linux / macOS
+```
+
+首次识别会自动下载 PP-OCR 模型（缓存在 `~/.paddlex/official_models`）。
+
+> **印章识别默认策略（`OCR_SEAL_STRATEGY=color`）**：不依赖 PP-StructureV3，也不需要额外的印章模型。
+> 流程为「整页红色连通域定位印章 → 按红色范围收紧并正方形化 → 只保留红色像素（抹掉黑色签名/压字）
+> → 极坐标展开弧形文字并镜像校正 → 在文字首尾的空缺处切开 → 整条一次 OCR（按横坐标排序）」，
+> 只复用已经加载的通用 OCR 模型，内存增量几乎为零。
+>
+> 找切点时分两步：先按整条条带找留白；若公章在留白处加印了**印章编码数字**（这些数字在外圈、字形很小，
+> 会把留白切成碎段），再只看内圈半幅（大字所在半径）重新定位，避免切口落在字上导致整串文字被旋转。
+> 文字铺满整圈、确实找不到留白时（如中英双环的长英文单位名）自动退回「上下半圆分段」读取。
+> 实测：H3C 证书约 20 秒、毕业证（淡色扫描章）约 40 秒、投保确认函单页印章约 2 秒，
+> 能读出「新华三技术有限公司 * H3C TECHNOLOGIES」「重庆城市科技学院」「巴中薇轩劳务有限公司」这类环形章文。
+>
+> **不需要设 `OCR_ENABLE_SEAL=1`**：印章是否识别由请求里的 `enableSeal`（Java 侧按 `docType` 决定）控制，
+> `OCR_ENABLE_SEAL` 现在只用来打开重量级的 PP-StructureV3 印章通道（`structure` / `both` 策略）。
+> 排查时先看边车 `GET /health`：`sealEnabled=true` 表示 color 通道可用。
+>
+> 其他取值：`structure` 走 PP-StructureV3 的 `seal_res_list`（老逻辑）；`model` 走官方印章模型；
+> `both` 依次尝试 color → model → structure，前一级有结果就返回。
+
+#### 印章模型策略（`OCR_SEAL_STRATEGY=model`）
+
+如果不想依赖自研的极坐标展开，可以改用 PaddleOCR 官方的**印章专用文字检测模型**：
+
+| 组件 | 模型 | 大小 | 说明 |
+|---|---|---|---|
+| 印章文字检测 | `PP-OCRv4_server_seal_det` | 109 MB | 专门针对印章弧形文字训练，输出弧形文字行的框 |
+| 文字识别 | `PP-OCRv6_medium_rec` | 74 MB | 与通用 OCR 复用同一份，不额外占内存 |
+
+关键是**关掉版面分析和文档预处理**：
+
+```python
+SealRecognition(
+    use_doc_orientation_classify=False,
+    use_doc_unwarping=False,
+    use_layout_detection=False,          # 不加载 PP-DocLayout（数 GB）
+    seal_text_detection_model_name="PP-OCRv4_server_seal_det",
+    text_recognition_model_name="PP-OCRv6_medium_rec",
+)
+```
+
+之前 PP-StructureV3 走不通，不是因为印章，而是它默认会把版面检测、表格、公式一整套模型都拉起来
+（2~4 GB，16G 机器直接 OOM）。这里只加载检测 + 识别两个模型，内存增量约 200 MB。
+
+分工上仍然是「红色连通域做粗定位」+「模型做精检测」：连通域定位又快又稳，不需要模型；
+而"哪些是印章文字、弧形文字怎么排"这种真正困难的部分交给模型，
+从而去掉了自研里最容易出错的三段——**极坐标展开、断口切点、镜像翻转**。
+
+```bash
+# Linux 服务器上（务必开 mkldnn，Windows 上因 PIR 缺陷只能关）
+export OCR_ENABLE_MKLDNN=1
+export OCR_SEAL_STRATEGY=both        # color 先跑，读不出再上模型
+python -m uvicorn app:app --host 127.0.0.1 --port 8100
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `OCR_SEAL_STRATEGY` | `color` | `model` 只用模型；`both` 逐级兜底 |
+| `OCR_SEAL_MODEL_DET` | `PP-OCRv4_server_seal_det` | 可换 `PP-OCRv4_mobile_seal_det`（约 6 MB） |
+| `OCR_SEAL_MODEL_DET_LIMIT` | `960` | 检测边长上限，`max` 类型不放大裁剪图 |
+
+> 速度上模型并不占优：Windows 关闭 mkldnn 时单枚印章 16~27 秒，而 color 策略约 2 秒。
+> 模型的价值在于**读得出 color 读不出的章**（淡色、压字、非红色），所以推荐 `both` 而不是 `model`。
+> 真实效果必须在 Linux + mkldnn 用生产样本实测后再决定是否切换。
+> 调 `OCR_SEAL_MAX_CANDIDATES`（默认 3）可限制单页最多处理几个候选章，控制耗时。
+>
+> **说明与限制**：淡色/扫描件印章会自动降低红色阈值重试一次；印章中心定位偏差较大、
+> 或章文被大面积文字压盖时，识别出的字可能齐全但**顺序会有出入**，属该类图像的正常表现。
+>
+> **若坚持用 structure 策略**：需先装 `paddlex[ocr]`（否则报 `A dependency error occurred during pipeline creation`），
+> 且 PP-StructureV3 默认加载 `PP-OCRv5_server` 系列大模型，单次识别常占 2~4GB 内存。内存吃紧（被 OOM 杀掉、
+> Java 侧报 `Connection reset`）时设 `OCR_SEAL_LIGHT=1`：用轻量 `PP-OCRv6_medium` 替换 server 级模型并关闭
+> 公式/图表/区域识别，代价是精度略降。若**启动阶段**就因预热崩掉，再叠加 `OCR_NO_SEAL_WARMUP=1`，
+> 启动只预热基础 OCR（几秒就绪），印章模型推迟到首个请求时懒加载。
+
+### 4.2 启动 Java 服务
+
+```bash
+mvn spring-boot:run
+# 或 IDEA 直接运行 OcrProjectApplication
+```
+
+> 注意：Spring Boot 3.2.5 要求 **JDK 17+**。原骨架的 `java.version=1.8` 与 Boot 3 冲突，已改为 17。
+
+### 4.3 联调验证
+
+边车起来后，用 Java 侧的接口联调脚本 `api-test.py`（见 §8.2）可一键验证全链路；
+也可直接拿你自己的图片发请求：
+
+```bash
+curl -X POST http://localhost:8089/api/v1/ocr/recognize \
+  -F "file=@你的图片.jpg" -F "docType=business_license"
+```
+
+> **Windows 已知问题**：Paddle 3.x 在 Windows 上默认开启 oneDNN，会抛
+> `NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support ...`，接口返回 500。
+> 边车默认已关闭（`OCR_ENABLE_MKLDNN=0`）。Linux 部署想换性能可设 `OCR_ENABLE_MKLDNN=1`；
+> 若开启后报同样错误，说明该平台 oneDNN 不可用，保持关闭即可。
+
+## 5. 接口
+
+### 5.1 通用识别
+
+```bash
+curl -X POST http://localhost:8089/api/v1/ocr/recognize \
+  -F "file=@营业执照.jpg" \
+  -F "docType=business_license" \
+  -F 'params={"returnBoxes":true,"fieldMapping":{"company_name":"companyName"}}'
+```
+
+`docType` 可省略（等价 `auto`），服务自动分类并把结果写回 `docType`。
+
+响应（节选）：
+
+```json
+{
+  "code": "200",
+  "msg": "success",
+  "requestId": "req-8f3c...",
+  "docType": "business_license",
+  "engine": "pp-ocrv5",
+  "pageCount": 1,
+  "pages": [
+    {
+      "pageNo": 1,
+      "width": 1200,
+      "height": 1600,
+      "words": [{"text": "名称", "confidence": 0.99, "box": [120, 210, 240, 250]}],
+      "tables": [],
+      "seals": []
+    }
+  ],
+  "fields": {
+    "companyName": "示例科技有限公司",
+    "creditCode": "91330106MA2ABCDE0D",
+    "legalPerson": "张三"
+  },
+  "warnings": [],
+  "elapsedSeconds": 0.51
+}
+```
+
+- `pages`：通用原始结果，任何调用方都可直接消费。
+- `fields`：按 `docType` 抽取的结构化字段，未识别为 `null`。
+- `warnings`：降级、页数截断、单页失败、字段为空等提示。
+- `elapsedSeconds`：整次识别墙钟耗时，秒，两位小数。
+
+只要字段、不要 words 明细时，用更轻的 `/summary`（见 §5.5）。
+
+### 5.2 params 开关
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `returnWords` / `returnBoxes` | true / true | 是否返回 words、是否返回坐标 |
+| `language` | ch | 引擎语言 |
+| `enableTable` / `enableSeal` | 按类型 | 覆盖特殊检测开关 |
+| `minConfidence` | 0 | 引擎侧置信度过滤 |
+| `fieldMapping` | {} | `输出别名: 规范字段名` |
+| `extra` | {} | 透传引擎的扩展参数 |
+
+### 5.3 批量 / 异步 / 能力清单
+
+```bash
+# 批量（单文件失败不影响整批）
+curl -X POST http://localhost:8089/api/v1/ocr/batch \
+  -F "files=@a.jpg" -F "files=@b.pdf" -F "docType=invoice"
+
+# 异步：提交后轮询
+curl -X POST http://localhost:8089/api/v1/ocr/tasks -F "file=@a.pdf" -F "docType=auto"
+curl http://localhost:8089/api/v1/ocr/tasks/{taskId}
+
+# 健康检查（不鉴权/不限流）、能力清单
+curl http://localhost:8089/api/v1/ocr/health
+curl http://localhost:8089/api/v1/ocr/doc-types
+```
+
+错误响应统一为 `{"code","msg","requestId"}`，HTTP 状态与 code 对应（400/401/413/415/429/500）。
+
+### 5.4 接口参数说明
+
+所有写接口（`/recognize`、`/batch`、`/tasks`）均为 `multipart/form-data`。开启鉴权后，除
+`/health`、`/doc-types` 外均需请求头 `X-Api-Key`（值见 `application.yml` 的 `ocr.security.api-keys`）。
+
+**POST `/recognize` — 通用识别（单文件）**
+
+| 参数 | 位置 | 必填 | 含义 |
+|---|---|---|---|
+| `file` | form-data 文件 | 是 | 待识别图片或 PDF。格式见 `ocr.preprocess.allowed-suffixes`，大小受 `ocr.limits.max-file-size` 限制 |
+| `docType` | form-data 文本 | 否 | 文档类型，取值见 `/doc-types`（如 `business_license`/`id_card`/`invoice`）。省略或传 `auto` 时自动分类并回写响应 |
+| `params` | form-data 文本 | 否 | 识别开关 JSON 字符串，字段见 §5.2 |
+
+**POST `/batch` — 批量识别**
+
+| 参数 | 位置 | 必填 | 含义 |
+|---|---|---|---|
+| `files` | form-data 文件（可重复） | 是（至少 1 个） | 一个或多个待识别文件，键名固定为 `files` |
+| `docType` | form-data 文本 | 否 | 作用于整批的统一类型；不传或 `auto` 时逐文件自动分类 |
+| `params` | form-data 文本 | 否 | 作用于整批的统一开关 JSON，语义同 `/recognize` |
+
+单文件失败不影响整批，错误条目写入 `items[]` 并带对应错误码。
+
+**POST `/tasks` — 异步提交**
+
+| 参数 | 位置 | 必填 | 含义 |
+|---|---|---|---|
+| `file` | form-data 文件 | 是 | 待识别图片或 PDF，语义同 `/recognize` |
+| `docType` | form-data 文本 | 否 | 文档类型，语义同 `/recognize` |
+| `params` | form-data 文本 | 否 | 识别开关 JSON，语义同 `/recognize` |
+
+立即返回 `taskId`（HTTP 202），随后用 `GET /tasks/{taskId}` 轮询。
+
+**GET `/tasks/{taskId}` — 查询任务**
+
+| 参数 | 位置 | 必填 | 含义 |
+|---|---|---|---|
+| `taskId` | 路径 | 是 | `POST /tasks` 返回的任务 ID；不存在返回 404 |
+
+**GET `/tasks/{taskId}/text` — 任务纯文本视图**
+
+| 参数 | 位置 | 必填 | 含义 |
+|---|---|---|---|
+| `taskId` | 路径 | 是 | 任务 ID；不存在返回 404。按页返回拼接全文，不含坐标/字段 |
+
+**GET `/health` — 健康检查**
+
+无参数。返回 `{status, service, primaryEngine, availableEngines, docTypes, runningTasks, time}`。
+不鉴权、不限流。
+
+**GET `/doc-types` — 能力清单**
+
+无参数。返回所有文档类型及其 `parserRegistered`、`sealDetection`、`table` 标志。
+不鉴权、不限流。
+
+### 5.5 精简识别（只要关键字段）
+
+```bash
+curl -X POST http://localhost:8089/api/v1/ocr/summary \
+  -F "file=@id-card.pdf" -F docType=id_card
+```
+
+与 `/recognize` 同一条识别链路、同一套 `docType` / `params`，但**不返回 pages、words、坐标、
+表格单元格和印章明细**，只返回业务真正要用的部分。响应体积通常只有完整结果的百分之几到三分之一
+（文字越密，省得越多）。
+
+响应：
+
+```json
+{
+  "code": "200",
+  "msg": "success",
+  "requestId": "req-8f3c...",
+  "docType": "id_card",
+  "engine": "paddleocr",
+  "pageCount": 1,
+  "fields": {
+    "side": "front",
+    "name": "吴思翰",
+    "gender": "男",
+    "ethnicity": "汉",
+    "birthDate": "2003-11-24",
+    "address": "重庆市万州区厦门大道1441号2单元3-2",
+    "idNumber": "50010120031124101X"
+  },
+  "text": "姓名吴思翰\n性别男民族汉\n出生 2003 年11 月 24 日\n…",
+  "warnings": [],
+  "elapsedSeconds": 46.66
+}
+```
+
+- `fields`：与 `/recognize` 完全一致的结构化字段。
+- `text`：按版面阅读顺序（自上而下、自左而右）拼接的纯文本，多页之间空一行；
+  `params.returnWords` 在此接口下被忽略，因为拼 `text` 必须用到 words。
+- 需要排查识别效果（框位置、置信度）时，仍请用 `/recognize`。
+
+## 6. 配置
+
+`src/main/resources/application.yml`：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `ocr.engine.primary` | http | 主引擎名 |
+| `ocr.engine.fallback` | [] | 降级顺序 |
+| `ocr.engine.http.base-url` | http://127.0.0.1:8100 | 边车地址 |
+| `ocr.preprocess.dpi` | 200 | PDF 栅格化 DPI |
+| `ocr.preprocess.max-pages` | 20 | 单次最大页数，超出截断并告警 |
+| `ocr.preprocess.max-edge` | 2600 | 长边缩放上限 |
+| `ocr.preprocess.deskew` | true | 投影方差法纠偏（±3°） |
+| `ocr.limits.max-file-bytes` | 30MB | 业务侧文件上限 |
+| `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权 |
+| `ocr.rate-limit.*` | 20 QPS / 40 突发 | 按 API Key 或 IP 的令牌桶 |
+| `ocr.task.max-concurrent` | 2 | 异步任务并发 |
+
+环境变量：`OCR_ENGINE_HTTP_BASEURL`、`OCR_SECURITY_ENABLED` 等（Spring 宽松绑定）。
+
+边车开关：`OCR_ENABLE_TABLE=1`（表格，需 PP-StructureV3）。印章默认走 color 策略，无需开关；
+`OCR_ENABLE_SEAL=1` 仅在改用 `structure` / `both` 策略时才需要。
+
+## 7. 扩展
+
+### 7.1 新增文档类型（不改引擎与接口）
+
+```java
+@Component
+public class BankStatementParser extends AbstractParser {
+    @Override public String docType() { return "bank_statement"; }
+
+    @Override public Map<String, Object> parse(RawOcrResult raw, ParseOptions opt) {
+        return parseBestPage(raw, opt, (layout, page) -> {
+            Map<String, Object> f = fields();
+            put(f, "accountName", layout.valueAfterLabel("户名", "账户名称"));
+            put(f, "accountNo", FieldUtils.digitsOnly(layout.valueAfterLabel("账号")));
+            return f;
+        });
+    }
+}
+```
+
+新增 Bean 即自动注册；`auto` 分类如需识别新类型，在 `DocTypeClassifier.RULES` 增加关键词权重即可。
+
+### 7.2 替换引擎
+
+实现 `OcrEngine`（`name()` / `recognize()` / 可选 `detectSeals()`），注册为 Bean，把 `ocr.engine.primary` 指过去即可。上层 Parser 与接口完全不变。
+
+### 7.3 版式取值能力（`DocLayout`）
+
+`valueAfterLabel` / `valueBelow` 已经处理了三类真实版式的坑，新增 Parser 直接复用即可：
+
+| 版式问题 | 表现 | 处理方式 |
+|---|---|---|
+| 大字距标签被拆成两个框 | 营业执照的「名&nbsp;&nbsp;&nbsp;&nbsp;称」出成 `名` + `称上海某某公司`，「类&nbsp;&nbsp;&nbsp;&nbsp;型」出成 `型` + 值 | `valueAfterLabel` 在标签匹配失败后，尝试「前半截 + 下一词开头」与「缺首字的尾字」两种合并 |
+| 左右两栏并排 | 「经营范围」在左栏折行七行，右栏同高度并列着「住所」，整行拼接会把两栏串成乱序文本 | `valueBelow` 按标签所在栏的右边界过滤文字，边界由标签行内连续文字的间距推出 |
+| 红章压字切出碎片 | 印章弧线被切成远高于字高的窄框（如 `限公司`、`管理局`），混进字段值 | 高度超过 `1.8 × 中位字高` 的框在取值时跳过 |
+
+`valueBelow` 的栏边界判断是**保守**的：如果标签右侧本来就没有同栏文字（标签与值分处上下两行），就不做任何过滤，退回到整行取值，单栏证件（身份证、驾驶证）行为不变。
+
+## 8. 测试
+
+### 8.1 单元测试（不依赖 Spring）
+
+```bash
+mvn test
+```
+
+覆盖：字段校验位（统一社会信用代码/身份证/Luhn/车牌）、版面取值（右侧/下方/防串列）、6 类 Parser 抽取、auto 分类。
+
+### 8.2 接口联调（测 Java 后端）
+
+**先决条件**：Java 服务在 `http://localhost:8089` 运行（IDEA 里 `mvn spring-boot:run`，或构建后 `java -jar`），且 Python 边车在 8100 运行（详见 §4）。
+
+**最省事的方式——用脚本（推荐，不踩 shell 转义坑）：**
+
+```bat
+cd /d D:\workspace\ocr-project
+python-engine\.venv\Scripts\python.exe api-test.py 你的图片.jpg --all
+```
+
+脚本会依次测 `/health`、`/doc-types`、`/recognize`，加上 `--all` 时连 `/batch`、`/tasks` 一起测，输出格式化 JSON。需要传入你自己的图片路径：`api-test.py 你的图.jpg --doc-type business_license`。
+
+**用 curl 测（注意 Windows shell 差异）：**
+
+- `cmd` 不支持 `\` 换行，必须写**一行**，或用 `^` 续行：
+
+  ```bat
+  curl -X POST http://localhost:8089/api/v1/ocr/recognize -F "file=@你的图片.jpg;type=image/png" -F "docType=business_license" -F "params={\"returnBoxes\":true}"
+  ```
+
+- PowerShell 用 `` ` `` 续行，且 `curl` 是 `Invoke-WebRequest` 的别名，要调真实 curl 用 `curl.exe`：
+
+  ```powershell
+  curl.exe -X POST http://localhost:8089/api/v1/ocr/recognize `
+    -F "file=@你的图片.jpg;type=image/png" `
+    -F "docType=business_license" `
+    -F "params={\"returnBoxes\":true}"
+  ```
+
+- 有 Git Bash / WSL 时，原来的 `\` 多行写法可直接用。
+
+> 你之前看到 `500` + `curl: (3) URL rejected`，就是因为 `cmd` 把 `\` 当成普通字符、把 `-F` 行当成独立命令执行，请求根本没带文件就发出去了——换上面任一种写法即可。
+
+## 9. 部署（传统方式：裸机 / 虚拟机）
+
+**需要两个进程，但不要求同一台机器。** Java 只通过 HTTP 调边车，二者是独立的可部署单元：
+
+```
+客户端 → ocr-service(Java, 8089) → HTTP → ocr-engine(PaddleOCR, 8100)
+```
+
+不依赖 Docker / K8s，直接用系统进程（systemd 或后台脚本）托管即可。PaddleOCR 是 Python + 原生推理库，只能以独立进程存在，无法打进 jar。
+
+### 9.1 构建产物
+
+```bash
+# Java：打可执行 jar（在仓库根）
+mvn clean package -DskipTests
+# 产物：target/ocr-project-0.0.1-SNAPSHOT.jar
+
+# Python 边车：准备虚拟环境（见 §4.1），无需“构建”，直接跑 app.py
+cd python-engine
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt   # Linux/macOS；Windows 见 §4.1
+```
+
+### 9.2 目录规划（建议）
+
+把两个组件放到同一台机的约定目录，便于 systemd 托管：
+
+```
+/opt/ocr/
+├── ocr-project.jar          # Java 产物
+├── python-engine/           # 边车源码（含 .venv）
+└── logs/                    # 运行日志
+```
+
+> 模型缓存：PaddleX 缓存在运行用户的 `~/.paddlex`（不是 `~/.paddleocr`），
+> 因为是宿主机目录，重启不会丢，**无需额外挂载**。
+
+### 9.3 用 systemd 托管（推荐生产）
+
+仓库 `deploy/` 下已提供两个 unit 文件，按需改路径后安装：
+
+```bash
+sudo cp deploy/ocr-engine.service  /etc/systemd/system/
+sudo cp deploy/ocr-service.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ocr-engine
+sudo systemctl enable --now ocr-service
+```
+
+常用运维：
+
+```bash
+sudo systemctl status ocr-engine ocr-service
+sudo journalctl -u ocr-service -f          # 看 Java 日志
+sudo journalctl -u ocr-engine  -f         # 看边车日志
+```
+
+- `ocr-service` 用 `Requires=ocr-engine.service` + `After=`，保证边车先起。
+- 边车只绑 `127.0.0.1:8100`，不对外暴露；Java 监听 `8089`。
+- 配置经环境变量注入：`OCR_ENGINE_HTTP_BASEURL`（边车地址）、`OCR_SECURITY_ENABLED`（鉴权开关）、
+  `OCR_LANG` / `OCR_ENABLE_MKLDNN` / `OCR_ENABLE_TABLE` / `OCR_ENABLE_SEAL`
+  （边车开关）、`OCR_SEAL_STRATEGY` / `OCR_SEAL_MAX_CANDIDATES`（印章策略）、
+  `OCR_SEAL_MODEL_DET` / `OCR_SEAL_MODEL_DET_LIMIT`（印章模型策略）。
+
+### 9.4 手动启动（开发 / 无 systemd）
+
+直接用仓库根 `deploy/start.sh`（后台拉起两进程，日志落 `logs/`）：
+
+```bash
+bash deploy/start.sh
+# 停止：kill $(pgrep -f 'uvicorn app:app') $(pgrep -f 'ocr-project.jar')
+```
+
+或手动两条命令：
+
+```bash
+# 终端 A：边车
+cd python-engine && .venv/bin/uvicorn app:app --host 127.0.0.1 --port 8100
+
+# 终端 B：Java
+java -Xms512m -Xmx2g -jar target/ocr-project-0.0.1-SNAPSHOT.jar
+```
+
+### 9.5 端口与暴露
+
+| 组件 | 端口 | 绑定 | 说明 |
+|---|---|---|---|
+| ocr-service (Java) | 8089 | 0.0.0.0 | 对外服务端口；如需公网，前置 Nginx 反代 |
+| ocr-engine (边车) | 8100 | 127.0.0.1 | 仅本机回环，不对外 |
+
+```bash
+curl http://localhost:8089/api/v1/ocr/health   # 应返回 status=UP
+```
+
+### 9.6 跨机部署
+
+引擎独立机器（生产、要 GPU 或独立扩容）时，把 `OCR_ENGINE_HTTP_BASEURL` 指到内网地址即可，
+Java 代码不动：
+
+```bash
+# 在 ocr-service.service 里改：
+Environment=OCR_ENGINE_HTTP_BASEURL=http://10.0.0.12:8100
+```
+
+### 9.7 实际约束
+
+1. **启动顺序**：Java 不硬依赖边车（首次请求才调用）；生产用 systemd `Requires` 让边车先就绪。
+2. **资源配比**：边车是瓶颈，建议 4C8G 起（模型常驻约 1–2G 内存，单页 CPU 数十毫秒到数百毫秒）；Java 1C2G 足够。
+3. **扩副本**：边车无状态（除模型缓存）可水平扩，前置 Nginx/网关；Java 的异步任务和限流都是**单实例内存态**，多副本要外置存储或会话粘性。
+4. **升级契约**：两边接口就是 `/v1/ocr` 的 JSON 字段，边车字段改名要同步 Java 的 `HttpOcrEngine`；建议 jar 与边车配置按同一版本号一起发。
+5. **数据不出域**：Java 与边车均可内网部署；模型缓存即运行用户家目录下的 `~/.paddlex`，重启不丢。
+
+## 10. 生产注意事项
+
+1. **任务存储**：`AsyncOcrTaskService` 用内存 Map + TTL，多实例部署需替换为 Redis/DB（只改存储实现）。
+2. **限流**：令牌桶为单实例内存态，集群需网关限流或 Redis 计数。
+3. **大文件**：PDF 逐页渲染，注意宿主机内存；建议按 `max-pages` 限制并前置压缩。
+4. **样本驱动**：P0 离线评测仍应先做——用真实样本量化各类型基线，再决定是否需要 KIE/VLM 兜底。
+5. **数据不出域**：Java 与边车均可内网部署；模型缓存目录即运行用户家目录下的 `~/.paddlex`，重启不丢。

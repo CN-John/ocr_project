@@ -1,0 +1,23 @@
+[Unit]
+Description=OCR Java 服务
+After=network.target ocr-engine.service
+Requires=ocr-engine.service
+
+[Service]
+Type=simple
+User=ocr
+Group=ocr
+WorkingDirectory=/opt/ocr
+Environment=JAVA_OPTS=-Xms512m -Xmx2g -XX:MaxRAMPercentage=75 -Duser.timezone=Asia/Shanghai
+Environment=SERVER_PORT=8089
+# 边车地址（跨机部署改这里即可，代码不动）
+Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100
+# 鉴权开关：true 时 /api/** 需带 X-Api-Key
+Environment=OCR_SECURITY_ENABLED=false
+ExecStart=/usr/bin/java $JAVA_OPTS -jar /opt/ocr/ocr-project.jar
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

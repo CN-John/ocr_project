@@ -1,0 +1,286 @@
+package com.john3.ocr.engine;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.john3.ocr.common.ErrorCode;
+import com.john3.ocr.common.OcrException;
+import com.john3.ocr.config.OcrProperties;
+import com.john3.ocr.model.BoundingBox;
+import com.john3.ocr.model.OcrImage;
+import com.john3.ocr.model.OcrWord;
+import com.john3.ocr.model.PageResult;
+import com.john3.ocr.model.RawOcrResult;
+import com.john3.ocr.model.SealResult;
+import com.john3.ocr.model.TableResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientResponseException;
+import org.springframework.web.client.RestTemplate;
+
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 通过 HTTP 调用 PaddleOCR 边车（python-engine）的引擎实现。
+ * <p>
+ * 之所以走边车而非 JNI：Python 侧模型升级/换引擎不影响 JVM 稳定性，也便于 GPU 独立扩容。
+ */
+@Component
+public class HttpOcrEngine implements OcrEngine {
+
+    private static final Logger log = LoggerFactory.getLogger(HttpOcrEngine.class);
+
+    private final OcrProperties properties;
+    private final ObjectMapper objectMapper;
+    private final RestTemplate restTemplate;
+
+    public HttpOcrEngine(OcrProperties properties, ObjectMapper objectMapper) {
+        this.properties = properties;
+        this.objectMapper = objectMapper;
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(properties.getEngine().getHttp().getConnectTimeoutMs());
+        factory.setReadTimeout(properties.getEngine().getHttp().getReadTimeoutMs());
+        this.restTemplate = new RestTemplate(factory);
+    }
+
+    @Override
+    public String name() {
+        return "http";
+    }
+
+    @Override
+    public boolean available() {
+        String baseUrl = properties.getEngine().getHttp().getBaseUrl();
+        return baseUrl != null && !baseUrl.isBlank();
+    }
+
+    @Override
+    public RawOcrResult recognize(OcrImage image, EngineOptions options) {
+        long start = System.currentTimeMillis();
+        ObjectNode payload = basePayload(image);
+        payload.put("language", options.getLanguage());
+        payload.put("returnBoxes", options.isReturnBoxes());
+        payload.put("enableTable", options.isEnableTable());
+        payload.put("enableSeal", options.isEnableSeal());
+        payload.put("minConfidence", options.getMinConfidence());
+        for (Map.Entry<String, Object> entry : options.getExtra().entrySet()) {
+            payload.set(entry.getKey(), objectMapper.valueToTree(entry.getValue()));
+        }
+
+        JsonNode root = post(properties.getEngine().getHttp().getRecognizePath(), payload);
+        RawOcrResult result = new RawOcrResult();
+        result.setEngine(root.path("engine").asText(name()));
+        result.setPages(parsePages(root, image));
+        result.setElapsedMs(root.path("elapsedMs").asLong(System.currentTimeMillis() - start));
+        return result;
+    }
+
+    @Override
+    public List<SealResult> detectSeals(OcrImage image, EngineOptions options) {
+        ObjectNode payload = basePayload(image);
+        payload.put("language", options.getLanguage());
+        JsonNode root = post(properties.getEngine().getHttp().getSealPath(), payload);
+        return parseSeals(root.path("seals"));
+    }
+
+    private ObjectNode basePayload(OcrImage image) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("image", Base64.getEncoder().encodeToString(image.getData()));
+        payload.put("mimeType", image.getMimeType());
+        payload.put("pageNo", image.getPageNo());
+        payload.put("sourceName", image.getSourceName());
+        return payload;
+    }
+
+    private JsonNode post(String path, ObjectNode payload) {
+        String url = trimTrailingSlash(properties.getEngine().getHttp().getBaseUrl()) + path;
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        String apiKey = properties.getEngine().getHttp().getApiKey();
+        if (apiKey != null && !apiKey.isBlank()) {
+            headers.set("X-Api-Key", apiKey);
+        }
+        try {
+            String body = restTemplate.postForObject(url, new HttpEntity<>(payload.toString(), headers), String.class);
+            if (body == null || body.isBlank()) {
+                throw new OcrException(ErrorCode.ENGINE_ERROR, "识别引擎返回空响应");
+            }
+            return objectMapper.readTree(body);
+        } catch (RestClientResponseException ex) {
+            String detail = ex.getResponseBodyAsString();
+            if (detail != null && detail.length() > 300) {
+                detail = detail.substring(0, 300);
+            }
+            throw new OcrException(ErrorCode.ENGINE_ERROR,
+                    "识别引擎 HTTP " + ex.getStatusCode().value() + ": " + detail, ex);
+        } catch (OcrException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new OcrException(ErrorCode.ENGINE_ERROR,
+                    "识别引擎不可达(" + url + "): " + ex.getMessage(), ex);
+        }
+    }
+
+    private String trimTrailingSlash(String url) {
+        if (url == null) {
+            return "";
+        }
+        return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+    }
+
+    private List<PageResult> parsePages(JsonNode root, OcrImage image) {
+        List<PageResult> pages = new ArrayList<>();
+        JsonNode pagesNode = root.path("pages");
+        if (pagesNode.isArray() && pagesNode.size() > 0) {
+            for (JsonNode pageNode : pagesNode) {
+                pages.add(parsePage(pageNode, image));
+            }
+            return pages;
+        }
+        pages.add(parsePage(root, image));
+        return pages;
+    }
+
+    private PageResult parsePage(JsonNode node, OcrImage image) {
+        PageResult page = new PageResult(node.path("pageNo").asInt(image.getPageNo()));
+        page.setWidth(node.path("width").asInt(image.getWidth()));
+        page.setHeight(node.path("height").asInt(image.getHeight()));
+        page.setWords(parseWords(node.path("words")));
+        page.setSeals(parseSeals(node.path("seals")));
+        page.setTables(parseTables(node.path("tables")));
+        return page;
+    }
+
+    private List<OcrWord> parseWords(JsonNode wordsNode) {
+        List<OcrWord> words = new ArrayList<>();
+        if (!wordsNode.isArray()) {
+            return words;
+        }
+        for (JsonNode wordNode : wordsNode) {
+            String text = wordNode.path("text").asText(null);
+            if (text == null || text.isEmpty()) {
+                continue;
+            }
+            BoundingBox box = parseBox(wordNode.path("box"));
+            if (box == null) {
+                box = parsePolygon(wordNode.path("points"));
+            }
+            words.add(new OcrWord(text, wordNode.path("confidence").asDouble(1.0),
+                    box == null ? new BoundingBox() : box));
+        }
+        return words;
+    }
+
+    private List<SealResult> parseSeals(JsonNode sealsNode) {
+        List<SealResult> seals = new ArrayList<>();
+        if (!sealsNode.isArray()) {
+            return seals;
+        }
+        for (JsonNode node : sealsNode) {
+            BoundingBox box = parseBox(node.path("box"));
+            if (box == null) {
+                box = parsePolygon(node.path("points"));
+            }
+            seals.add(new SealResult(node.path("text").asText(""),
+                    node.path("shape").asText("unknown"),
+                    node.path("confidence").asDouble(0.0),
+                    box == null ? new BoundingBox() : box));
+        }
+        return seals;
+    }
+
+    private List<TableResult> parseTables(JsonNode tablesNode) {
+        List<TableResult> tables = new ArrayList<>();
+        if (!tablesNode.isArray()) {
+            return tables;
+        }
+        for (JsonNode node : tablesNode) {
+            List<List<String>> cells = new ArrayList<>();
+            JsonNode cellsNode = node.path("cells");
+            if (cellsNode.isArray()) {
+                for (JsonNode rowNode : cellsNode) {
+                    List<String> row = new ArrayList<>();
+                    if (rowNode.isArray()) {
+                        for (JsonNode cell : rowNode) {
+                            row.add(cell.asText(""));
+                        }
+                    }
+                    cells.add(row);
+                }
+            }
+            BoundingBox box = parseBox(node.path("box"));
+            tables.add(new TableResult(node.path("rows").asInt(cells.size()),
+                    node.path("cols").asInt(cells.isEmpty() ? 0 : cells.get(0).size()),
+                    cells, box == null ? new BoundingBox() : box,
+                    node.path("confidence").asDouble(1.0)));
+        }
+        return tables;
+    }
+
+    private BoundingBox parseBox(JsonNode node) {
+        if (node == null || !node.isArray()) {
+            return null;
+        }
+        if (node.size() == 4 && node.get(0).isNumber()) {
+            return new BoundingBox(node.get(0).asInt(), node.get(1).asInt(),
+                    node.get(2).asInt(), node.get(3).asInt());
+        }
+        if (node.size() >= 8) {
+            return parsePolygon(node);
+        }
+        return null;
+    }
+
+    /**
+     * 兼容 4 点 / 多点多边形坐标，统一转轴对齐包围盒。
+     */
+    private BoundingBox parsePolygon(JsonNode node) {
+        if (node == null || !node.isArray() || node.size() < 4) {
+            return null;
+        }
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        if (node.get(0).isArray()) {
+            for (JsonNode point : node) {
+                if (!point.isArray() || point.size() < 2) {
+                    continue;
+                }
+                int x = (int) Math.round(point.get(0).asDouble());
+                int y = (int) Math.round(point.get(1).asDouble());
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
+            }
+        } else {
+            for (int i = 0; i + 1 < node.size(); i += 2) {
+                int x = (int) Math.round(node.get(i).asDouble());
+                int y = (int) Math.round(node.get(i + 1).asDouble());
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
+            }
+        }
+        if (minX == Integer.MAX_VALUE) {
+            return null;
+        }
+        return new BoundingBox(minX, minY, maxX, maxY);
+    }
+
+    /** 供健康检查展示。 */
+    public String targetUrl() {
+        return trimTrailingSlash(properties.getEngine().getHttp().getBaseUrl())
+                + properties.getEngine().getHttp().getRecognizePath();
+    }
+}
