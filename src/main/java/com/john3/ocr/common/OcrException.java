@@ -39,12 +39,16 @@ public class OcrException extends RuntimeException {
                 return 401;
             case NOT_FOUND:
                 return 404;
+            case METHOD_NOT_ALLOWED:
+                return 405;
             case PAYLOAD_TOO_LARGE:
                 return 413;
             case UNSUPPORTED_MEDIA_TYPE:
                 return 415;
             case RATE_LIMITED:
                 return 429;
+            case SERVICE_BUSY:
+                return 503;
             case OK:
                 return 200;
             default:
