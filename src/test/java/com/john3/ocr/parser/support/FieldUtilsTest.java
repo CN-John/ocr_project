@@ -48,5 +48,16 @@ class FieldUtilsTest {
         assertTrue(FieldUtils.isValidPlate("京A12345"));
         assertTrue(FieldUtils.isValidPlate("浙A1234D"));
         assertFalse(FieldUtils.isValidPlate("AB12345"));
+        // 实物号牌的分隔点不应影响校验
+        assertTrue(FieldUtils.isValidPlate("川A·88888"));
+        assertTrue(FieldUtils.isValidPlate("川A-88888"));
+    }
+
+    @Test
+    void stripsPlateSeparators() {
+        assertEquals("川A88888", FieldUtils.stripPlateSeparators("川A·88888"));
+        assertEquals("川A88888", FieldUtils.stripPlateSeparators("川 A · 88888"));
+        assertEquals("川A88888", FieldUtils.stripPlateSeparators("川A•88888"));
+        assertEquals("", FieldUtils.stripPlateSeparators(null));
     }
 }

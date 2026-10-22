@@ -127,7 +127,9 @@ public class DocTypeClassifier {
     }
 
     private boolean containsPlate(String compact) {
-        for (String candidate : FieldUtils.extractAll(compact,
+        // 号牌间隔号（川A·88888）会切断正则，先去掉分隔符号
+        String text = FieldUtils.stripPlateSeparators(compact);
+        for (String candidate : FieldUtils.extractAll(text,
                 "[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}")) {
             if (FieldUtils.isValidPlate(candidate)) {
                 return true;

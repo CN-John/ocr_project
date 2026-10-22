@@ -38,6 +38,27 @@ class BankCardAndPlateParserTest {
     }
 
     @Test
+    void extractsPlateWithSeparatorDot() {
+        // 号牌实物带分隔点，OCR 原文是「川A·88888」，不能因此抽不到字段
+        RawOcrResult raw = raw(line("川A·88888"));
+
+        Map<String, Object> fields = new VehiclePlateParser().parse(raw, ParseOptions.defaults());
+
+        assertEquals("川A88888", fields.get("plateNumber"));
+        assertEquals(0.98, ((Number) fields.get("confidence")).doubleValue(), 0.001);
+    }
+
+    @Test
+    void extractsPlateSplitIntoSeparateWords() {
+        // 分隔点被单独识别成一个词时也要能拼回
+        RawOcrResult raw = raw(line("川A", "·", "88888"));
+
+        Map<String, Object> fields = new VehiclePlateParser().parse(raw, ParseOptions.defaults());
+
+        assertEquals("川A88888", fields.get("plateNumber"));
+    }
+
+    @Test
     void extractsVehicleLicense() {
         RawOcrResult raw = raw(
                 line("机动车行驶证"),

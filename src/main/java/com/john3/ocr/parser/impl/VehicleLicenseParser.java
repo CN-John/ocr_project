@@ -57,13 +57,15 @@ public class VehicleLicenseParser extends AbstractParser {
     }
 
     private String plateNumber(DocLayout layout) {
-        String plate = layout.firstRegex(
+        // 号牌间隔号（川A·88888）会切断正则，先去掉分隔符号
+        String plate = FieldUtils.extractFirst(FieldUtils.stripPlateSeparators(layout.compactText()),
                 "[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
                         + "[A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}");
         if (FieldUtils.isValidPlate(plate)) {
             return plate;
         }
-        String labeled = FieldUtils.norm(layout.valueAfterLabel("号牌号码", "车牌号"));
+        String labeled = FieldUtils.stripPlateSeparators(
+                FieldUtils.norm(layout.valueAfterLabel("号牌号码", "车牌号")));
         return FieldUtils.isValidPlate(labeled) ? labeled : FieldUtils.clean(labeled);
     }
 

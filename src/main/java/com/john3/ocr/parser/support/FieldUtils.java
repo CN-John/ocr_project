@@ -19,6 +19,10 @@ public final class FieldUtils {
             "(\\d{4})\\s*[年./-]\\s*(\\d{1,2})\\s*[月./-]\\s*(\\d{1,2})\\s*日?");
     private static final Pattern DATE_COMPACT = Pattern.compile("(?<!\\d)(\\d{4})(\\d{2})(\\d{2})(?!\\d)");
     private static final Pattern AMOUNT_PATTERN = Pattern.compile("[-+]?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{1,2})?|[-+]?\\d+(?:\\.\\d{1,2})?");
+    /** 号牌分隔符：间隔号、着重号、各种点、全角标点、连字符/短横线、下划线、波浪号、空白。 */
+    private static final Pattern PLATE_SEPARATOR = Pattern.compile(
+            "[\\s\\u00A0\\u00B7\\u2022\\u2027\\u2219\\u22C5\\u3002\\u30FB\\uFF61\\uFF65\\uFF0E\\uFF0D"
+                    + "\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015.\\-_~]+");
 
     private static final int[] CREDIT_WEIGHTS = {1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28};
     private static final String CREDIT_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY";
@@ -283,8 +287,20 @@ public final class FieldUtils {
         return sum % 10 == 0;
     }
 
+    /**
+     * 去掉号牌上的分隔符号：发牌机关代号与序号之间的分隔点（{@code 川A·88888}）、
+     * OCR 常把分隔点识别成的小圆点/短横线/下划线，以及空白。
+     * 这些字符会把「省份简称 + 字母 + 序号」的正则切断，导致整块号牌匹配不上。
+     */
+    public static String stripPlateSeparators(String text) {
+        if (text == null) {
+            return "";
+        }
+        return PLATE_SEPARATOR.matcher(text).replaceAll("");
+    }
+
     public static boolean isValidPlate(String plate) {
-        return plate != null && plate.replaceAll("\\s", "").matches(
+        return plate != null && stripPlateSeparators(plate).matches(
                 "[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
                         + "[A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}");
     }
