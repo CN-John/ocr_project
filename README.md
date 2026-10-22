@@ -618,7 +618,7 @@ curl http://127.0.0.1:8100/health     # "ready": true 即就绪
 
 ```bash
 cd python-engine
-sudo ./install.sh --apt --systemd --mirror
+sudo ./install.sh --sysdeps --systemd --mirror
 sudo systemctl status ocr-engine
 ```
 
@@ -629,7 +629,7 @@ sudo systemctl status ocr-engine
 | `--mirror` | PyPI 走阿里云镜像 |
 | `--gpu cuda118` / `--gpu cuda126` | 装 `paddlepaddle-gpu`（按 CUDA 版本选官方源）；不传为 CPU 版 |
 | `--systemd` | 生成 `/etc/systemd/system/ocr-engine.service`（路径/用户/端口按实际填）并 `enable --now` |
-| `--apt` | 先用 apt 装 `python3-venv libgl1 libglib2.0-0 libgomp1` |
+| `--sysdeps`（旧名 `--apt`） | 按包管理器补系统库：apt 装 `python3-venv libgl1 libglib2.0-0 libgomp1`；dnf/yum 装 `mesa-libGL glib2 libgomp libgfortran gcc`（Rocky/RHEL） |
 | `--python PATH` / `--venv PATH` | 指定解释器 / 虚拟环境目录 |
 | `--host` / `--port` / `--user` | systemd 服务的监听地址、端口、运行用户（默认 `127.0.0.1` / `8100` / `sudo` 前的登录用户） |
 | `--no-warmup` / `--warmup-timeout N` | 跳过预热 / 预热超时秒数（默认 900） |
@@ -655,7 +655,131 @@ sudo systemctl status ocr-engine
 2. `OCR_WORKERS>1` 时每个进程各加载一份模型，内存按倍数增长；单机建议单进程，扩容靠多实例 / 多机。
 3. GPU 版要求驱动与 CUDA 运行时匹配（`nvidia-smi` 能出卡）；Tesla P4（sm_61）只能用 **CUDA 11.8** 的 wheel，
    即 `--gpu cuda118`。
-4. `install.sh` 只装依赖、不改系统配置；除 `--apt`（apt 装库）与 `--systemd`（写 unit + 启服务）外不需要 root。
+4. `install.sh` 只装依赖、不改系统配置；除 `--sysdeps`（装系统库）与 `--systemd`（写 unit + 启服务）外不需要 root。
+
+### 9.9 Rocky Linux / RHEL 部署（首次上线清单）
+
+Rocky 9 最小化安装，从零到可用的完整顺序。**除第 1、2、7 步外都以部署用户 `ocr` 执行**，避免模型缓存落到别的用户家目录。
+
+#### 1) 系统依赖（root）
+
+```bash
+sudo dnf install -y git python3.11 python3.11-pip python3.11-devel \
+    gcc gcc-c++ mesa-libGL glib2 libgomp libgfortran ca-certificates
+# 只在同机跑 Java 服务时才需要
+sudo dnf install -y java-17-openjdk-headless
+```
+
+> `mesa-libGL` 提供 `libGL.so.1`、`glib2` 提供 `libglib-2.0.so.0`，缺任意一个 `import cv2` 就报错；
+> `libgomp` / `libgfortran` 是 Paddle、numpy/scipy 的运行时依赖。Rocky 8 同样适用（自带的 python3.9 也能跑 Paddle 3.x）。
+
+#### 2) 服务账号与目录（root）
+
+```bash
+sudo useradd --system --create-home --home-dir /var/lib/ocr --shell /sbin/nologin ocr
+sudo mkdir -p /opt/ocr && sudo chown ocr:ocr /opt/ocr
+```
+
+- 代码必须放 `/opt/ocr`（`usr_t`，SELinux 默认放行）；放 `/root`、`/home` 下 systemd 服务会读不到。
+- 模型缓存是运行用户的 `~/.paddlex`，即 `/var/lib/ocr/.paddlex`。
+
+#### 3) 拉代码（`ocr` 身份）
+
+私有仓库二选一。**Deploy Key（只读）推荐**：
+
+```bash
+sudo install -d -o ocr -g ocr -m 700 /var/lib/ocr/.ssh
+sudo -u ocr ssh-keygen -t ed25519 -N '' -f /var/lib/ocr/.ssh/id_ed25519
+sudo cat /var/lib/ocr/.ssh/id_ed25519.pub      # 粘到 GitHub → Settings → Deploy keys，不要勾 Allow write
+
+sudo -u ocr -H ssh -o StrictHostKeyChecking=accept-new -T git@github.com   # 预置 known_hosts，退出码 1 属正常
+sudo -u ocr -H git clone git@github.com:CN-John/ocr_project.git /opt/ocr/app
+```
+
+服务器出不了网 / 拉不动 GitHub 时，在本地打成 bundle 再传：
+
+```bash
+# 本地（Windows 也可）
+git bundle create ocr.bundle --all
+scp ocr.bundle user@server:/tmp/
+# 服务器
+sudo -u ocr -H git clone /tmp/ocr.bundle /opt/ocr/app
+```
+
+#### 4) 装边车（`ocr` 身份：venv + 依赖 + 预热）
+
+```bash
+sudo -u ocr -H bash -lc 'cd /opt/ocr/app/python-engine && ./install.sh --mirror --warmup-timeout 1800'
+```
+
+第 1 步已经手工装过系统库，所以这里**不加 `--sysdeps`**（`ocr` 用户没有 sudo，加了会失败）。
+预热会把模型下到 `/var/lib/ocr/.paddlex`，跑完脚本会自动停掉临时进程。
+
+#### 5) 注册 systemd（root）
+
+```bash
+cd /opt/ocr/app/python-engine
+sudo ./install.sh --systemd --user ocr --no-warmup
+sudo systemctl status ocr-engine
+journalctl -u ocr-engine -f
+```
+
+`--no-warmup` 是因为第 4 步已预热；重复执行会复用 `.venv`，pip 只会做依赖检查。
+
+#### 6) Java 服务
+
+本地 `mvn clean package -DskipTests` 后上传，服务器不需要装 Maven：
+
+```bash
+scp target/ocr-project-0.0.1-SNAPSHOT.jar user@server:/tmp/
+sudo install -m 0644 -o ocr -g ocr /tmp/ocr-project-0.0.1-SNAPSHOT.jar /opt/ocr/ocr-project.jar
+sudo cp /opt/ocr/app/deploy/ocr-service.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ocr-service
+```
+
+`deploy/ocr-service.service` 里的 `WorkingDirectory=/opt/ocr`、`User=ocr`、jar 路径与这套布局正好对应。
+
+#### 7) 防火墙 / SELinux（root）
+
+```bash
+systemctl is-active firewalld || sudo systemctl enable --now firewalld   # 最小化安装可能没装
+sudo firewall-cmd --permanent --add-port=8089/tcp && sudo firewall-cmd --reload
+sudo firewall-cmd --list-ports
+```
+
+- 边车只绑 `127.0.0.1:8100`，**不要**对公网放行 8100。
+- SELinux 保持 enforcing 即可（自定义 unit 以 `unconfined_service_t` 跑，读 `/opt/ocr` 没问题）。
+  若前面挂 Nginx 反代 8089，需要 `sudo setsebool -P httpd_can_network_connect 1`。
+
+#### 8) 验证
+
+```bash
+curl http://127.0.0.1:8100/health                  # ready=true
+curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
+```
+
+#### 常见报错对照
+
+| 现象 | 原因与处理 |
+|---|---|
+| `libGL.so.1: cannot open shared object file` | 缺 `mesa-libGL` |
+| `libglib-2.0.so.0` / `libgomp.so.1` 缺失 | 缺 `glib2` / `libgomp` |
+| `pip install` 卡住或 SSL 超时 | 加 `--mirror`，或 `pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/` |
+| systemd 启动报 `Permission denied` / 退出码 200 | 代码放在 `/root`、`/home`，或 `.venv` 属主不是 `ocr`（`chown -R ocr:ocr /opt/ocr/app`） |
+| 首次请求要几十秒 | 模型仍在下载，看 `/var/lib/ocr/.paddlex` 的大小；预热没跑完就重启会重下 |
+| 模型每次重启都重新下载 | 预热用户与服务用户不一致，检查 `.paddlex` 属主是否为 `ocr` |
+| 8089 外部访问不通 | `firewall-cmd --list-ports` 确认 8089/tcp 已放行 |
+| `import paddle` 报 `GLIBC_2.xx not found` | Python/系统过旧，Rocky 8 需 ≥ 8.6，建议直接上 Rocky 9 |
+
+#### 升级
+
+```bash
+sudo -u ocr -H git -C /opt/ocr/app pull
+sudo systemctl restart ocr-engine ocr-service
+```
+
+依赖没变就不用重跑 `install.sh`；`requirements.txt` 有改动时再执行一次第 4 步（`--no-warmup` 可跳过预热）。
 
 ## 10. 生产注意事项
 

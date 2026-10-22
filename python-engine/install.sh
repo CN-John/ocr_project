@@ -7,8 +7,8 @@
 #   ./install.sh --gpu cuda118          装 GPU 版 PaddlePaddle（CUDA 11.8）
 #   ./install.sh --gpu cuda126          装 GPU 版 PaddlePaddle（CUDA 12.6）
 #   ./install.sh --systemd              装完并注册 systemd 服务（需 root）
-#   ./install.sh --apt                  先用 apt 补系统库（libgl1 / libgomp1 等）
-#   sudo ./install.sh --systemd --apt   典型生产部署
+#   ./install.sh --sysdeps              先用系统包管理器补库（apt / dnf / yum 自动识别）
+#   sudo ./install.sh --systemd --sysdeps   典型生产部署（Debian / Rocky 通用）
 #
 # 常用参数：
 #   --python PATH        指定解释器（默认依次找 python3.12 / 3.11 / 3.10 / python3）
@@ -38,7 +38,7 @@ MIRROR_URL="https://mirrors.aliyun.com/pypi/simple/"
 GPU=""
 DO_WARMUP=1
 DO_SYSTEMD=0
-DO_APT=0
+DO_SYSDEPS=0
 SERVICE_PORT="${OCR_ENGINE_PORT:-8100}"
 SERVICE_HOST="127.0.0.1"
 SERVICE_USER="${SUDO_USER:-$(id -un)}"
@@ -71,7 +71,7 @@ while [ $# -gt 0 ]; do
     --gpu)          GPU="cuda118"; shift
                     if [ $# -gt 0 ] && [[ "$1" == cuda* ]]; then GPU="$1"; shift; fi ;;
     --systemd)      DO_SYSTEMD=1; shift ;;
-    --apt)          DO_APT=1; shift ;;
+    --sysdeps|--apt) DO_SYSDEPS=1; shift ;;
     --port)         need_arg "$@"; SERVICE_PORT="$2"; shift 2 ;;
     --host)         need_arg "$@"; SERVICE_HOST="$2"; shift 2 ;;
     --user)         need_arg "$@"; SERVICE_USER="$2"; shift 2 ;;
@@ -90,13 +90,25 @@ case "$OS" in
   *) die "本脚本面向 Linux/macOS，Windows 请用 run.bat" ;;
 esac
 
-[ "$(id -u)" = "0" ] || [ -n "$SUDO" ] || warn "非 root 且无 sudo，--apt / --systemd 会失败"
+[ "$(id -u)" = "0" ] || [ -n "$SUDO" ] || warn "非 root 且无 sudo，--sysdeps / --systemd 会失败"
 
-if [ "$DO_APT" = "1" ]; then
-  command -v apt-get >/dev/null 2>&1 || die "--apt 只支持 Debian/Ubuntu；请手工安装 libgl1 libglib2.0-0 libgomp1"
-  info "安装系统库：python3-venv libgl1 libglib2.0-0 libgomp1 ..."
-  $SUDO apt-get update -qq
-  $SUDO apt-get install -y python3-venv libgl1 libglib2.0-0 libgomp1 libgfortran5 ca-certificates
+if [ "$DO_SYSDEPS" = "1" ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    info "安装系统库（apt）：python3-venv libgl1 libglib2.0-0 libgomp1 ..."
+    $SUDO apt-get update -qq
+    $SUDO apt-get install -y python3-venv libgl1 libglib2.0-0 libgomp1 libgfortran5 ca-certificates
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    PKG_MGR="dnf"
+    command -v dnf >/dev/null 2>&1 || PKG_MGR="yum"
+    info "安装系统库（$PKG_MGR，Rocky / RHEL / CentOS）：mesa-libGL glib2 libgomp libgfortran ..."
+    $SUDO "$PKG_MGR" install -y mesa-libGL glib2 libgomp libgfortran ca-certificates gcc gcc-c++ \
+      || die "系统库安装失败，请检查网络或软件源（Rocky 9 需保证 AppStream / BaseOS 可用）"
+    # Python 3.11 只在 AppStream 提供时装；装不上不致命，系统 python3（3.9）也能跑 Paddle 3.x
+    $SUDO "$PKG_MGR" install -y python3.11 python3.11-pip python3.11-devel >/dev/null 2>&1 \
+      || warn "python3.11 不可用，将回退到系统自带 python3（建议 ≥3.9）"
+  else
+    warn "未识别包管理器，请手工安装：RHEL 系 mesa-libGL glib2 libgomp libgfortran；Debian 系 libgl1 libglib2.0-0 libgomp1"
+  fi
 fi
 
 if [ -z "$PYTHON_BIN" ]; then
@@ -122,7 +134,7 @@ if [ -x "$VENV_DIR/bin/python" ]; then
 else
   info "创建虚拟环境：$VENV_DIR"
   "$PYTHON_BIN" -m venv "$VENV_DIR" \
-    || die "创建虚拟环境失败。Debian/Ubuntu 需先装 python3-venv（或加 --apt）"
+    || die "创建虚拟环境失败。Debian/Ubuntu 需先装 python3-venv（或加 --sysdeps）"
 fi
 VPY="$VENV_DIR/bin/python"
 [ -x "$VPY" ] || die "虚拟环境异常：$VPY 不存在"
