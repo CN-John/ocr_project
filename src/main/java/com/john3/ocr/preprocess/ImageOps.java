@@ -22,16 +22,15 @@ public final class ImageOps {
     private ImageOps() {
     }
 
-    public static BufferedImage read(byte[] data) {
+    /**
+     * 尝试用 JDK ImageIO 解码，解不了（WebP/AVIF/HEIC 或损坏文件）返回 {@code null}，
+     * 由调用方决定是原样透传给边车还是直接报错。
+     */
+    public static BufferedImage tryRead(byte[] data) {
         try (ByteArrayInputStream in = new ByteArrayInputStream(data)) {
-            BufferedImage image = ImageIO.read(in);
-            if (image == null) {
-                throw new OcrException(ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                        "无法解析图片内容，请确认格式为 JPG/PNG/BMP/TIFF/WEBP 之一");
-            }
-            return image;
-        } catch (IOException ex) {
-            throw new OcrException(ErrorCode.UNSUPPORTED_MEDIA_TYPE, "图片解码失败: " + ex.getMessage(), ex);
+            return ImageIO.read(in);
+        } catch (IOException | RuntimeException ex) {
+            return null;
         }
     }
 

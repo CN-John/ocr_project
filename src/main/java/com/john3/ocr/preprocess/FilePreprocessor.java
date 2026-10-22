@@ -58,8 +58,12 @@ public class FilePreprocessor {
                 throw new OcrException(ErrorCode.BAD_REQUEST, "PDF 解析失败: " + ex.getMessage(), ex);
             }
         } else {
-            BufferedImage image = ImageOps.read(data);
-            images.add(finish(image, 1, fileName));
+            BufferedImage image = ImageOps.tryRead(data);
+            if (image != null) {
+                images.add(finish(image, 1, fileName));
+            } else {
+                images.add(passThrough(data, fileName, warnings));
+            }
         }
 
         if (images.isEmpty()) {
@@ -79,6 +83,30 @@ public class FilePreprocessor {
         }
         byte[] png = ImageOps.toPng(image);
         return new OcrImage(png, "image/png", image.getWidth(), image.getHeight(), pageNo, fileName);
+    }
+
+    /**
+     * Java 侧解不了的格式（WebP / AVIF / GIF）原样交给边车：Pillow 能解，只是跳过了纠偏与缩放。
+     * 完全认不出的内容（HTML 错误页、损坏文件、HEIC）仍按 415 拒绝，并在信息里给出实际识别到的格式。
+     */
+    private OcrImage passThrough(byte[] data, String fileName, List<String> warnings) {
+        ImageFormat format = ImageFormat.detect(data);
+        if (format.isEngineDecodable()) {
+            log.warn("Java 无法解码 {}，已原样透传给识别引擎（跳过纠偏/缩放）file={} size={}B",
+                    format.getLabel(), fileName, data.length);
+            warnings.add("图像实际格式为 " + format.getLabel() + "，已跳过纠偏与缩放，原样交给识别引擎");
+            return new OcrImage(data, format.getMimeType(), 0, 0, 1, fileName);
+        }
+        String detail;
+        if (format.isJdkDecodable()) {
+            detail = "文件头是 " + format.getLabel() + "，但内容无法解码，文件可能已损坏或下载不完整";
+        } else if (format == ImageFormat.UNKNOWN) {
+            detail = "无法识别文件内容，可能是损坏的文件或非图片";
+        } else {
+            detail = "检测到实际格式为 " + format.getLabel() + "，Java 服务不支持，请先转为 JPG/PNG 后上传";
+        }
+        throw new OcrException(ErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "无法解析图片内容：" + detail + "（支持 JPG/PNG/BMP/TIFF/WEBP/GIF）");
     }
 
     private boolean isPdf(byte[] data, String fileName, String contentType) {

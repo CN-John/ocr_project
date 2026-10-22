@@ -810,6 +810,7 @@ curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
 | `import paddle` 报 `GLIBC_2.xx not found` | Python/系统过旧，Rocky 8 需 ≥ 8.6，建议直接上 Rocky 9 |
 | 边车日志 / Java 日志出现 `ConvertPirAttribute2RuntimeAttribute not support` | Paddle 3.x 的 PIR + oneDNN 缺陷（Xeon Gold 5115 等 CPU 会触发）；设 `OCR_ENABLE_MKLDNN=0` 重启边车，`/health` 里 `mkldnn` 应为 `false` |
 | `java -jar` 报「没有主清单属性」 | jar 是普通瘦 jar，`spring-boot-maven-plugin` 的 `repackage` 没执行；确认 pom.xml 中该插件绑定了 `repackage`，并重新 `./build.sh` |
+| 接口返回 415「无法解析图片内容」 | 文件实际格式与扩展名不符（最常见是 `xxx.jpg` 其实是 WebP）或文件损坏。看返回里的「文件头是…」提示：WebP/AVIF/GIF 会原样透传给边车，正常也能识别；HEIC 需先转 JPG |
 
 #### 升级
 
