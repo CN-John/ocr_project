@@ -180,8 +180,32 @@ else
   pip_install -r "$REQ"
 fi
 
+# 系统库预检：opencv / Paddle 运行时依赖，缺了 import cv2 就报 libGL.so.1
+check_system_libs() {
+  command -v ldconfig >/dev/null 2>&1 || return 0
+  local libs=(libGL.so.1 libglib-2.0.so.0 libgomp.so.1)
+  local missing=() lib
+  for lib in "${libs[@]}"; do
+    ldconfig -p 2>/dev/null | grep -q "$lib" || missing+=("$lib")
+  done
+  if [ ${#missing[@]} -eq 0 ]; then
+    return 0
+  fi
+  warn "缺少系统库：${missing[*]}（opencv / Paddle 运行时依赖）"
+  if command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    die "先执行：sudo dnf install -y mesa-libGL glib2 libgomp libgfortran
+      或重跑本脚本并加 --sysdeps（会自动装）"
+  elif command -v apt-get >/dev/null 2>&1; then
+    die "先执行：sudo apt-get install -y libgl1 libglib2.0-0 libgomp1
+      或重跑本脚本并加 --sysdeps（会自动装）"
+  else
+    die "请手工安装系统图形/运行时库：libGL.so.1、libglib-2.0.so.0、libgomp.so.1"
+  fi
+}
+
 info "校验核心依赖 ..."
-"$VPY" - <<'PY' || die "依赖校验失败，请查看上面的报错"
+check_system_libs
+if "$VPY" - <<'PY'
 import paddle, paddleocr, paddlex, fastapi, uvicorn  # noqa: F401
 print("  paddle   ", paddle.__version__)
 print("  paddleocr", paddleocr.__version__)
@@ -190,6 +214,14 @@ print("  fastapi  ", fastapi.__version__)
 device = "gpu" if paddle.device.is_compiled_with_cuda() else "cpu"
 print("  device   ", device)
 PY
+then
+  info "依赖校验通过"
+else
+  warn "常见原因：缺系统库（libGL.so.1 / libglib-2.0.so.0 / libgomp.so.1），或 Python 3.13 与 Paddle 版本不匹配"
+  warn "  Rocky/RHEL   sudo dnf install -y mesa-libGL glib2 libgomp libgfortran"
+  warn "  Debian/Ubuntu sudo apt-get install -y libgl1 libglib2.0-0 libgomp1"
+  die "依赖校验失败，请按上面的报错处理"
+fi
 
 # ------------------------------------------------------------ 3. 模型预热
 if [ "$DO_WARMUP" = "1" ]; then
