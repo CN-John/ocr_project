@@ -10,6 +10,8 @@ Group=ocr
 WorkingDirectory=/opt/ocr
 Environment=JAVA_OPTS=-Xms512m -Xmx2g -XX:MaxRAMPercentage=75 -Duser.timezone=Asia/Shanghai
 Environment=SERVER_PORT=8089
+# ERROR 日志文件目录（logback-spring.xml 读 LOG_PATH；app.log 走 journal）
+Environment=LOG_PATH=/opt/ocr/logs
 # 边车地址（跨机部署改这里即可，代码不动）
 Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100
 # 鉴权开关：true 时 /api/** 需带 X-Api-Key

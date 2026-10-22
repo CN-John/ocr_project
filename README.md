@@ -55,6 +55,12 @@ src/main/java/com/john3/ocr/
 ├── preprocess/      PDF/图片预处理
 ├── security/        API Key 鉴权、令牌桶限流
 └── service/         识别编排、异步任务
+build.sh             Spring Boot 打包（mvn package → target/*.jar）
+start.sh             Spring Boot 启停（PID + 日志，仅 Java 进程）
+deploy/              部署产物
+├── ocr-engine.service   边车 systemd unit
+├── ocr-service.service  Java systemd unit
+└── start.sh             一键拉起两个进程（nohup，无 PID 管理）
 python-engine/       PaddleOCR 边车（FastAPI）
 ├── app.py           识别服务
 ├── run.bat          Windows 启动脚本
@@ -491,7 +497,7 @@ python-engine\.venv\Scripts\python.exe api-test.py 你的图片.jpg --all
 
 ```bash
 # Java：打可执行 jar（在仓库根）
-mvn clean package -DskipTests
+./build.sh                      # 等价 mvn clean package -DskipTests；--tests 连测试一起跑
 # 产物：target/ocr-project-0.0.1-SNAPSHOT.jar
 
 # Python 边车：无需“构建”，装完依赖直接跑（详见 §9.8）
@@ -549,22 +555,48 @@ sudo journalctl -u ocr-engine  -f         # 看边车日志
 
 ### 9.4 手动启动（开发 / 无 systemd）
 
-直接用仓库根 `deploy/start.sh`（后台拉起两进程，日志落 `logs/`）：
+三个脚本的分工：
+
+| 脚本 | 管哪个进程 | 特点 |
+|---|---|---|
+| `python-engine/run.sh` | 边车 8100 | PID + 日志，`start/stop/status/logs` |
+| `start.sh` | Java 8089 | PID + 日志，`start/stop/status/logs` |
+| `deploy/start.sh` | 两个一起起 | `nohup` 拉起，无 PID 文件，用 `pgrep` 停 |
+
+分别管理（推荐，两个进程互不影响）：
+
+```bash
+cd python-engine && ./run.sh start
+cd .. && ./start.sh start          # 需要先 ./build.sh 产出 jar
+```
+
+一条命令全起（临时环境 / 首次验证）：
 
 ```bash
 bash deploy/start.sh
 # 停止：kill $(pgrep -f 'uvicorn app:app') $(pgrep -f 'ocr-project.jar')
 ```
 
-或手动两条命令：
+也可以前台直跑，日志直接打到终端：
 
 ```bash
-# 终端 A：边车（也可以 ./run.sh start 后台跑）
-cd python-engine && ./run.sh
-
-# 终端 B：Java
-java -Xms512m -Xmx2g -jar target/ocr-project-0.0.1-SNAPSHOT.jar
+cd python-engine && ./run.sh       # 终端 A
+./start.sh                         # 终端 B
 ```
+
+Java 的 `JAVA_OPTS`（默认 `-Xms512m -Xmx2g -Duser.timezone=Asia/Shanghai`）、`SERVER_PORT`（8089）、
+`OCR_ENGINE_HTTP_BASEURL`（边车地址）都在启动前 `export` 即可覆盖；额外参数（如
+`--spring.profiles.active=prod`）直接跟在命令后面。
+
+日志都在 `logs/` 下：
+
+| 文件 | 内容 |
+|---|---|
+| `app.log` | 完整输出（stdout，INFO/WARN/ERROR 全都有），`./start.sh logs` 跟踪 |
+| `error.log` | 只收 ERROR（`logback-spring.xml` 配置，按天 + 20MB 滚动，留 14 天），`./start.sh logs error` 跟踪 |
+
+`app.log` 由 `start.sh` 的 stdout 重定向产生；`error.log` 由 logback 单独写，两者不重复记录同一行。
+systemd 部署时 `app.log` 由 journal 承担（`journalctl -u ocr-service -f`），`error.log` 仍落在 `LOG_PATH`。
 
 ### 9.5 端口与暴露
 
@@ -728,7 +760,7 @@ journalctl -u ocr-engine -f
 
 #### 6) Java 服务
 
-本地 `mvn clean package -DskipTests` 后上传，服务器不需要装 Maven：
+本地 `./build.sh` 后上传（Windows 用 Git Bash 跑，或直接 `mvn clean package -DskipTests`），服务器不需要装 Maven：
 
 ```bash
 scp target/ocr-project-0.0.1-SNAPSHOT.jar user@server:/tmp/
@@ -770,6 +802,7 @@ curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
 | 首次请求要几十秒 | 模型仍在下载，看 `/var/lib/ocr/.paddlex` 的大小；预热没跑完就重启会重下 |
 | 模型每次重启都重新下载 | 预热用户与服务用户不一致，检查 `.paddlex` 属主是否为 `ocr` |
 | 8089 外部访问不通 | `firewall-cmd --list-ports` 确认 8089/tcp 已放行 |
+| 找不到日志 / `error.log` 是空的 | 后台模式看 `logs/app.log`；`error.log` 只收 ERROR（没出现 ERROR 时不会生成）；systemd 看 `journalctl -u ocr-service` |
 | `import paddle` 报 `GLIBC_2.xx not found` | Python/系统过旧，Rocky 8 需 ≥ 8.6，建议直接上 Rocky 9 |
 
 #### 升级
