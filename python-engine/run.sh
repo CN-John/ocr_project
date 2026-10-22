@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# =============================================================================
+# PaddleOCR 边车 —— Linux / macOS 启动脚本（Windows 用 run.bat）
+#
+#   ./run.sh              前台启动，Ctrl+C 退出
+#   ./run.sh --reload     前台启动并热重载（开发用，改 app.py 自动生效）
+#   ./run.sh start        后台启动：日志 logs/engine.log，PID logs/engine.pid
+#   ./run.sh stop         停止后台进程
+#   ./run.sh restart      重启后台进程
+#   ./run.sh status       查看进程状态与 /health
+#   ./run.sh logs         跟踪日志（tail -f，Ctrl+C 只是退出跟踪）
+#
+# 首次使用先装环境：./install.sh
+#
+# 环境变量（不设置则用下列默认值，导出后即生效）：
+#   OCR_ENGINE_HOST=127.0.0.1  监听地址；跨机部署改 0.0.0.0 或内网 IP
+#   OCR_ENGINE_PORT=8100       监听端口
+#   OCR_WORKERS=1              进程数；>1 时每个进程各加载一份模型，内存按倍数增长
+#   OCR_ENABLE_MKLDNN=1        oneDNN 加速，Linux 默认开（Windows 因 PIR 缺陷只能关）
+# 其余 OCR_* 开关见 app.py 文件头注释。
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+LOG_DIR="$SCRIPT_DIR/logs"
+LOG_FILE="$LOG_DIR/engine.log"
+PID_FILE="$LOG_DIR/engine.pid"
+
+: "${OCR_ENGINE_HOST:=127.0.0.1}"
+: "${OCR_ENGINE_PORT:=8100}"
+: "${OCR_WORKERS:=1}"
+: "${OCR_LANG:=ch}"
+: "${OCR_ENABLE_MKLDNN:=1}"
+: "${OCR_ENABLE_TABLE:=0}"
+: "${OCR_ENABLE_SEAL:=0}"
+: "${OCR_SEAL_LIGHT:=0}"
+: "${OCR_NO_SEAL_WARMUP:=0}"
+: "${OCR_SEAL_STRATEGY:=color}"
+: "${OCR_SEAL_MODEL_DET:=PP-OCRv4_server_seal_det}"
+: "${OCR_DET_LIMIT:=960}"
+export OCR_LANG OCR_ENABLE_MKLDNN OCR_ENABLE_TABLE OCR_ENABLE_SEAL \
+       OCR_SEAL_LIGHT OCR_NO_SEAL_WARMUP OCR_SEAL_STRATEGY \
+       OCR_SEAL_MODEL_DET OCR_DET_LIMIT
+
+PY=""
+
+usage() {
+  awk 'NR<=2 {next} /^# =+$/ {exit} {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"
+}
+
+pick_python() {
+  if [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+    PY="$SCRIPT_DIR/.venv/bin/python"
+  elif [ -x "$SCRIPT_DIR/.venv/Scripts/python.exe" ]; then
+    # 在 Git Bash / MSYS 下复用 Windows 的 .venv（正式部署仍建议用 Linux）
+    PY="$SCRIPT_DIR/.venv/Scripts/python.exe"
+  elif command -v python3 >/dev/null 2>&1; then
+    PY="$(command -v python3)"
+    echo "[警告] 未找到 .venv，改用系统 Python（$(command -v python3)）。" >&2
+    echo "        依赖可能不全，推荐先执行 ./install.sh" >&2
+  else
+    echo "[错误] 未找到 Python 解释器，请先执行 ./install.sh" >&2
+    exit 1
+  fi
+}
+
+# 监听 0.0.0.0 / :: 时本机探测走回环地址
+probe_host() {
+  case "$OCR_ENGINE_HOST" in
+    0.0.0.0|::|"[::]") echo "127.0.0.1" ;;
+    *) echo "$OCR_ENGINE_HOST" ;;
+  esac
+}
+
+health_json() {
+  local h
+  h="$(probe_host)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 3 "http://$h:$OCR_ENGINE_PORT/health"
+  else
+    "$PY" -c 'import sys,urllib.request
+print(urllib.request.urlopen("http://%s:%s/health" % (sys.argv[1], sys.argv[2]), timeout=3).read().decode())' \
+      "$h" "$OCR_ENGINE_PORT"
+  fi
+}
+
+uvicorn_args() {
+  # --workers 只在实际多进程时传入，避免与 --reload 冲突
+  UVICORN_ARGS=(app:app --host "$OCR_ENGINE_HOST" --port "$OCR_ENGINE_PORT")
+  if [ "$OCR_WORKERS" -gt 1 ]; then
+    UVICORN_ARGS+=(--workers "$OCR_WORKERS")
+  fi
+}
+
+banner() {
+  echo "[ocr-engine] http://$OCR_ENGINE_HOST:$OCR_ENGINE_PORT" \
+       "lang=$OCR_LANG mkldnn=$OCR_ENABLE_MKLDNN table=$OCR_ENABLE_TABLE" \
+       "seal=$OCR_ENABLE_SEAL($OCR_SEAL_STRATEGY) light=$OCR_SEAL_LIGHT" \
+       "nowarmup=$OCR_NO_SEAL_WARMUP det_limit=$OCR_DET_LIMIT workers=$OCR_WORKERS"
+}
+
+start_fg() {
+  uvicorn_args
+  banner
+  exec "$PY" -m uvicorn "${UVICORN_ARGS[@]}" "$@"
+}
+
+is_running() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start_daemon() {
+  mkdir -p "$LOG_DIR"
+  if is_running; then
+    echo "[ocr-engine] 已在运行 pid=$(cat "$PID_FILE")，如需重启请用 ./run.sh restart"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+  uvicorn_args
+  banner
+  nohup "$PY" -m uvicorn "${UVICORN_ARGS[@]}" "$@" >>"$LOG_FILE" 2>&1 &
+  echo $! >"$PID_FILE"
+  echo "[ocr-engine] 已后台启动 pid=$(cat "$PID_FILE")，日志 $LOG_FILE"
+  echo "[ocr-engine] 模型加载需数十秒，用 ./run.sh status 查看就绪状态"
+}
+
+stop_daemon() {
+  if ! is_running; then
+    rm -f "$PID_FILE"
+    echo "[ocr-engine] 未在运行"
+    return 0
+  fi
+  local pid
+  pid="$(cat "$PID_FILE")"
+  echo "[ocr-engine] 停止 pid=$pid ..."
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "[ocr-engine] 未在 10s 内退出，强制结束"
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  echo "[ocr-engine] 已停止"
+}
+
+show_status() {
+  if is_running; then
+    echo "[运行中] pid=$(cat "$PID_FILE")  $OCR_ENGINE_HOST:$OCR_ENGINE_PORT"
+  else
+    echo "[未运行] $OCR_ENGINE_HOST:$OCR_ENGINE_PORT"
+  fi
+  echo -n "[health ] "
+  if ! health_json 2>/dev/null; then
+    echo "无响应"
+  fi
+  echo
+}
+
+main() {
+  local cmd=""
+  case "${1:-}" in
+    start|stop|restart|status|logs) cmd="$1"; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+  esac
+
+  if [ "$cmd" = "logs" ]; then
+    [ -f "$LOG_FILE" ] || { echo "[ocr-engine] 还没有日志，先执行 ./run.sh start" >&2; exit 1; }
+    exec tail -n 100 -f "$LOG_FILE"
+  fi
+
+  pick_python
+
+  case "$cmd" in
+    "")       start_fg "$@" ;;
+    start)    start_daemon "$@" ;;
+    stop)     stop_daemon ;;
+    restart)  stop_daemon; start_daemon "$@" ;;
+    status)   show_status ;;
+  esac
+}
+
+main "$@"

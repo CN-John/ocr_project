@@ -56,6 +56,10 @@ src/main/java/com/john3/ocr/
 ├── security/        API Key 鉴权、令牌桶限流
 └── service/         识别编排、异步任务
 python-engine/       PaddleOCR 边车（FastAPI）
+├── app.py           识别服务
+├── run.bat          Windows 启动脚本
+├── run.sh           Linux/macOS 启动脚本（前台 / start / stop / status / logs）
+└── install.sh       Linux 部署脚本（venv + 依赖 + 预热 + systemd）
 ```
 
 ## 4. 快速开始
@@ -75,14 +79,23 @@ pip install -r requirements.txt          # paddlepaddle + paddleocr + paddlex[oc
 > 这是 **印章、表格识别（PP-StructureV3）** 的硬性前置；只装 `paddleocr` 主包会在 `OCR_ENABLE_SEAL=1` 或
 > `OCR_ENABLE_TABLE=1` 启动时报 `A dependency error occurred during pipeline creation`，务必用本文件的完整依赖安装。
 
-启动（Windows 用封装脚本，自动优先使用同目录 `.venv`；Linux/macOS 直接用 uvicorn）：
+启动（两个平台都有封装脚本，自动优先使用同目录 `.venv`）：
 
 ```bat
-run.bat                                  # 真实 PaddleOCR，首次会下载模型；印章默认可用（color 策略）
+REM Windows
+run.bat                                  :: 真实 PaddleOCR，首次会下载模型；印章默认可用（color 策略）
 ```
 
 ```bash
-uvicorn app:app --host 0.0.0.0 --port 8100   # Linux / macOS
+# Linux / macOS：装环境 + 启动（详见 §9.8）
+./install.sh                             # 创建 .venv 并装依赖，可选 --systemd 注册服务
+./run.sh                                 # 前台启动；./run.sh start 后台，./run.sh status 查状态
+```
+
+也可以不用脚本，直接调 uvicorn：
+
+```bash
+uvicorn app:app --host 0.0.0.0 --port 8100
 ```
 
 首次识别会自动下载 PP-OCR 模型（缓存在 `~/.paddlex/official_models`）。
@@ -481,10 +494,9 @@ python-engine\.venv\Scripts\python.exe api-test.py 你的图片.jpg --all
 mvn clean package -DskipTests
 # 产物：target/ocr-project-0.0.1-SNAPSHOT.jar
 
-# Python 边车：准备虚拟环境（见 §4.1），无需“构建”，直接跑 app.py
+# Python 边车：无需“构建”，装完依赖直接跑（详见 §9.8）
 cd python-engine
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt   # Linux/macOS；Windows 见 §4.1
+./install.sh                     # 一步完成 venv + 依赖；Windows 见 §4.1
 ```
 
 ### 9.2 目录规划（建议）
@@ -511,6 +523,13 @@ sudo cp deploy/ocr-service.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now ocr-engine
 sudo systemctl enable --now ocr-service
+```
+
+边车的 unit 也可以由脚本按**实际安装路径**自动生成（不用手工改 `/opt/ocr`）：
+
+```bash
+cd python-engine
+sudo ./install.sh --systemd --port 8100     # 生成 /etc/systemd/system/ocr-engine.service 并开机自启
 ```
 
 常用运维：
@@ -540,8 +559,8 @@ bash deploy/start.sh
 或手动两条命令：
 
 ```bash
-# 终端 A：边车
-cd python-engine && .venv/bin/uvicorn app:app --host 127.0.0.1 --port 8100
+# 终端 A：边车（也可以 ./run.sh start 后台跑）
+cd python-engine && ./run.sh
 
 # 终端 B：Java
 java -Xms512m -Xmx2g -jar target/ocr-project-0.0.1-SNAPSHOT.jar
@@ -575,6 +594,68 @@ Environment=OCR_ENGINE_HTTP_BASEURL=http://10.0.0.12:8100
 3. **扩副本**：边车无状态（除模型缓存）可水平扩，前置 Nginx/网关；Java 的异步任务和限流都是**单实例内存态**，多副本要外置存储或会话粘性。
 4. **升级契约**：两边接口就是 `/v1/ocr` 的 JSON 字段，边车字段改名要同步 Java 的 `HttpOcrEngine`；建议 jar 与边车配置按同一版本号一起发。
 5. **数据不出域**：Java 与边车均可内网部署；模型缓存即运行用户家目录下的 `~/.paddlex`，重启不丢。
+
+### 9.8 Python 边车一键部署（`install.sh` / `run.sh`）
+
+`python-engine/` 下两个脚本，只负责边车本身（Java 侧仍按 §9.1 打包）：
+
+| 脚本 | 职责 |
+|---|---|
+| `install.sh` | 一次性：检查 Python → 建 `.venv` → 装依赖 → 预热模型 → 可选注册 systemd |
+| `run.sh` | 日常：前台 / 后台启动、停止、重启、状态、日志（对标 Windows 的 `run.bat`） |
+
+典型流程（Ubuntu / Debian / CentOS 通用）：
+
+```bash
+cd python-engine
+chmod +x install.sh run.sh            # git 检出不保留可执行位时才需要
+./install.sh --mirror                 # 国内网络走阿里云 PyPI；首次会下载模型
+./run.sh                              # 前台启动；后台用 ./run.sh start
+curl http://127.0.0.1:8100/health     # "ready": true 即就绪
+```
+
+生产环境一步到位（装系统库 + 装依赖 + 注册开机自启）：
+
+```bash
+cd python-engine
+sudo ./install.sh --apt --systemd --mirror
+sudo systemctl status ocr-engine
+```
+
+`install.sh` 参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--mirror` | PyPI 走阿里云镜像 |
+| `--gpu cuda118` / `--gpu cuda126` | 装 `paddlepaddle-gpu`（按 CUDA 版本选官方源）；不传为 CPU 版 |
+| `--systemd` | 生成 `/etc/systemd/system/ocr-engine.service`（路径/用户/端口按实际填）并 `enable --now` |
+| `--apt` | 先用 apt 装 `python3-venv libgl1 libglib2.0-0 libgomp1` |
+| `--python PATH` / `--venv PATH` | 指定解释器 / 虚拟环境目录 |
+| `--host` / `--port` / `--user` | systemd 服务的监听地址、端口、运行用户（默认 `127.0.0.1` / `8100` / `sudo` 前的登录用户） |
+| `--no-warmup` / `--warmup-timeout N` | 跳过预热 / 预热超时秒数（默认 900） |
+
+`run.sh` 子命令：
+
+```bash
+./run.sh          # 前台，Ctrl+C 退出；加 --reload 热重载
+./run.sh start    # 后台：PID 写 logs/engine.pid，日志 logs/engine.log
+./run.sh status   # 进程状态 + /health
+./run.sh logs     # tail -f 日志
+./run.sh stop | restart
+```
+
+环境变量（`run.sh` 与自动生成的 systemd unit 都读）：`OCR_ENGINE_HOST`、`OCR_ENGINE_PORT`、`OCR_WORKERS`、
+`OCR_ENABLE_MKLDNN`、`OCR_SEAL_STRATEGY` 等，完整清单见 `app.py` 文件头注释。与 Windows 只有一处默认值差异：
+**`OCR_ENABLE_MKLDNN` 在 Linux 上默认 `1`**（oneDNN 可用，明显更快），`run.bat` 因 Windows 的 PIR 缺陷默认 `0`。
+
+注意事项：
+
+1. 模型缓存落**运行用户**的 `~/.paddlex`。`sudo ./install.sh --systemd` 生成的服务用户是 `SUDO_USER`，
+   若与实际执行预热的用户不一致，服务首次请求会重新下载模型（脚本结束时会提示）。
+2. `OCR_WORKERS>1` 时每个进程各加载一份模型，内存按倍数增长；单机建议单进程，扩容靠多实例 / 多机。
+3. GPU 版要求驱动与 CUDA 运行时匹配（`nvidia-smi` 能出卡）；Tesla P4（sm_61）只能用 **CUDA 11.8** 的 wheel，
+   即 `--gpu cuda118`。
+4. `install.sh` 只装依赖、不改系统配置；除 `--apt`（apt 装库）与 `--systemd`（写 unit + 启服务）外不需要 root。
 
 ## 10. 生产注意事项
 

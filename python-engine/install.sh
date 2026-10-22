@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# =============================================================================
+# PaddleOCR 边车 —— Linux 一键部署脚本
+#
+#   ./install.sh                        装依赖（CPU 版），创建 .venv
+#   ./install.sh --mirror               走阿里云 PyPI 镜像（国内网络更快）
+#   ./install.sh --gpu cuda118          装 GPU 版 PaddlePaddle（CUDA 11.8）
+#   ./install.sh --gpu cuda126          装 GPU 版 PaddlePaddle（CUDA 12.6）
+#   ./install.sh --systemd              装完并注册 systemd 服务（需 root）
+#   ./install.sh --apt                  先用 apt 补系统库（libgl1 / libgomp1 等）
+#   sudo ./install.sh --systemd --apt   典型生产部署
+#
+# 常用参数：
+#   --python PATH        指定解释器（默认依次找 python3.12 / 3.11 / 3.10 / python3）
+#   --venv PATH          虚拟环境目录（默认 <脚本目录>/.venv）
+#   --port N             systemd 服务的监听端口（默认 8100）
+#   --host ADDR          systemd 服务的监听地址（默认 127.0.0.1）
+#   --user NAME          systemd 运行用户（默认 sudo 前的登录用户）
+#   --no-warmup          跳过模型预热（首次识别时再下载）
+#   --warmup-timeout N   预热等待秒数（默认 900，模型大 + 网络慢时调大）
+#   -h, --help           显示本帮助
+#
+# 脚本做四件事：
+#   1. 检查系统 / Python 版本（PaddlePaddle 3.x 需 Python 3.9+，推荐 3.10~3.12）
+#   2. 创建虚拟环境并安装 requirements.txt（含 paddlex[ocr]）
+#   3. 可选：预热模型并跑通 /health，确认依赖装全了
+#   4. 可选：生成 /etc/systemd/system/ocr-engine.service 并开机自启
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+VENV_DIR="$SCRIPT_DIR/.venv"
+PYTHON_BIN=""
+USE_MIRROR=0
+MIRROR_URL="https://mirrors.aliyun.com/pypi/simple/"
+GPU=""
+DO_WARMUP=1
+DO_SYSTEMD=0
+DO_APT=0
+SERVICE_PORT="${OCR_ENGINE_PORT:-8100}"
+SERVICE_HOST="127.0.0.1"
+SERVICE_USER="${SUDO_USER:-$(id -un)}"
+WARMUP_TIMEOUT=900
+
+SUDO=""
+if [ "$(id -u)" != "0" ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  fi
+fi
+
+info()  { printf '\033[32m[install]\033[0m %s\n' "$*"; }
+warn()  { printf '\033[33m[警告]\033[0m %s\n' "$*" >&2; }
+die()   { printf '\033[31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  awk 'NR<=2 {next} /^# =+$/ {exit} {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"
+}
+
+need_arg() {
+  [ $# -ge 2 ] && [ -n "$2" ] || die "参数 $1 缺少取值"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --python)       need_arg "$@"; PYTHON_BIN="$2"; shift 2 ;;
+    --venv)         need_arg "$@"; VENV_DIR="$2"; shift 2 ;;
+    --mirror)       USE_MIRROR=1; shift ;;
+    --gpu)          GPU="cuda118"; shift
+                    if [ $# -gt 0 ] && [[ "$1" == cuda* ]]; then GPU="$1"; shift; fi ;;
+    --systemd)      DO_SYSTEMD=1; shift ;;
+    --apt)          DO_APT=1; shift ;;
+    --port)         need_arg "$@"; SERVICE_PORT="$2"; shift 2 ;;
+    --host)         need_arg "$@"; SERVICE_HOST="$2"; shift 2 ;;
+    --user)         need_arg "$@"; SERVICE_USER="$2"; shift 2 ;;
+    --no-warmup)    DO_WARMUP=0; shift ;;
+    --warmup-timeout) need_arg "$@"; WARMUP_TIMEOUT="$2"; shift 2 ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) die "未知参数：$1（用 --help 查看用法）" ;;
+  esac
+done
+
+# ---------------------------------------------------------------- 0. 前置检查
+OS="$(uname -s)"
+case "$OS" in
+  Linux) ;;
+  Darwin) warn "检测到 macOS，仅安装依赖；--systemd 不可用" ; DO_SYSTEMD=0 ;;
+  *) die "本脚本面向 Linux/macOS，Windows 请用 run.bat" ;;
+esac
+
+[ "$(id -u)" = "0" ] || [ -n "$SUDO" ] || warn "非 root 且无 sudo，--apt / --systemd 会失败"
+
+if [ "$DO_APT" = "1" ]; then
+  command -v apt-get >/dev/null 2>&1 || die "--apt 只支持 Debian/Ubuntu；请手工安装 libgl1 libglib2.0-0 libgomp1"
+  info "安装系统库：python3-venv libgl1 libglib2.0-0 libgomp1 ..."
+  $SUDO apt-get update -qq
+  $SUDO apt-get install -y python3-venv libgl1 libglib2.0-0 libgomp1 libgfortran5 ca-certificates
+fi
+
+if [ -z "$PYTHON_BIN" ]; then
+  for c in python3.12 python3.11 python3.10 python3.9 python3; do
+    if command -v "$c" >/dev/null 2>&1; then PYTHON_BIN="$(command -v "$c")"; break; fi
+  done
+fi
+[ -n "$PYTHON_BIN" ] || die "未找到 Python 3，请先安装 python3（推荐 3.10~3.12）"
+"$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
+  || die "Python 版本过低（$("$PYTHON_BIN" -V 2>&1)），PaddlePaddle 3.x 需要 3.9+"
+info "Python：$PYTHON_BIN（$("$PYTHON_BIN" -V 2>&1)）"
+
+if [ "$DO_SYSTEMD" = "1" ] && [ "$(id -u)" != "0" ] && [ -z "$SUDO" ]; then
+  die "--systemd 需要 root 权限"
+fi
+
+# ------------------------------------------------------------ 1. 虚拟环境
+if [ -d "$VENV_DIR" ] && [ ! -x "$VENV_DIR/bin/python" ]; then
+  die "$VENV_DIR 已存在但不是可用的虚拟环境，请先删除它"
+fi
+if [ -x "$VENV_DIR/bin/python" ]; then
+  info "复用已有虚拟环境：$VENV_DIR"
+else
+  info "创建虚拟环境：$VENV_DIR"
+  "$PYTHON_BIN" -m venv "$VENV_DIR" \
+    || die "创建虚拟环境失败。Debian/Ubuntu 需先装 python3-venv（或加 --apt）"
+fi
+VPY="$VENV_DIR/bin/python"
+[ -x "$VPY" ] || die "虚拟环境异常：$VPY 不存在"
+
+pip_install() {
+  if [ "$USE_MIRROR" = "1" ]; then
+    "$VPY" -m pip install -i "$MIRROR_URL" "$@"
+  else
+    "$VPY" -m pip install "$@"
+  fi
+}
+
+info "升级 pip / setuptools / wheel ..."
+pip_install --upgrade pip setuptools wheel
+
+# ---------------------------------------------------------------- 2. 依赖
+REQ="$SCRIPT_DIR/requirements.txt"
+[ -f "$REQ" ] || die "缺少 requirements.txt"
+
+if [ -n "$GPU" ]; then
+  case "$GPU" in
+    cuda118) PADDLE_INDEX="https://www.paddlepaddle.org.cn/packages/stable/cu118/" ;;
+    cuda126) PADDLE_INDEX="https://www.paddlepaddle.org.cn/packages/stable/cu126/" ;;
+    *) die "不支持的 GPU 版本：$GPU（可选 cuda118 / cuda126）" ;;
+  esac
+  info "GPU 模式（$GPU）：卸掉可能存在的 CPU 版，再装其余依赖 ..."
+  "$VPY" -m pip uninstall -y paddlepaddle >/dev/null 2>&1 || true
+  TMP_REQ="$(mktemp)"
+  trap 'rm -f "$TMP_REQ"' EXIT
+  grep -v '^[[:space:]]*paddlepaddle' "$REQ" >"$TMP_REQ" || true
+  pip_install -r "$TMP_REQ"
+  rm -f "$TMP_REQ"
+  info "安装 paddlepaddle-gpu（源 $PADDLE_INDEX）..."
+  if "$VPY" -m pip show paddlepaddle-gpu >/dev/null 2>&1; then
+    info "已安装 paddlepaddle-gpu，跳过"
+  else
+    "$VPY" -m pip install "paddlepaddle-gpu>=3.0.0" \
+      -i "$PADDLE_INDEX" --extra-index-url https://pypi.org/simple \
+      || die "GPU 版安装失败。确认 CUDA/cuDNN 版本与 $GPU 匹配，或改用 CPU 版重跑本脚本"
+  fi
+else
+  info "安装 CPU 依赖（paddlepaddle + paddleocr + paddlex[ocr]），体积较大请耐心等待 ..."
+  pip_install -r "$REQ"
+fi
+
+info "校验核心依赖 ..."
+"$VPY" - <<'PY' || die "依赖校验失败，请查看上面的报错"
+import paddle, paddleocr, paddlex, fastapi, uvicorn  # noqa: F401
+print("  paddle   ", paddle.__version__)
+print("  paddleocr", paddleocr.__version__)
+print("  paddlex  ", paddlex.__version__)
+print("  fastapi  ", fastapi.__version__)
+device = "gpu" if paddle.device.is_compiled_with_cuda() else "cpu"
+print("  device   ", device)
+PY
+
+# ------------------------------------------------------------ 3. 模型预热
+if [ "$DO_WARMUP" = "1" ]; then
+  info "预热模型（首次会下载 PP-OCR 模型到 ~/.paddlex，约需数分钟）..."
+  mkdir -p "$SCRIPT_DIR/logs"
+  export OCR_ENGINE_HOST="$SERVICE_HOST" OCR_ENGINE_PORT="$SERVICE_PORT"
+  if bash "$SCRIPT_DIR/run.sh" start >/dev/null 2>&1; then
+    deadline=$((SECONDS + WARMUP_TIMEOUT))
+    ready=0
+    while [ $SECONDS -lt $deadline ]; do
+      if "$VPY" - "$SERVICE_HOST" "$SERVICE_PORT" <<'PY' >/dev/null 2>&1
+import json, sys, urllib.request
+host, port = sys.argv[1], sys.argv[2]
+if host in ("0.0.0.0", "::"):
+    host = "127.0.0.1"
+try:
+    data = json.load(urllib.request.urlopen("http://%s:%s/health" % (host, port), timeout=3))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if data.get("ready") else 1)
+PY
+      then
+        ready=1
+        break
+      fi
+      sleep 3
+    done
+    if [ "$ready" = "1" ]; then
+      info "边车已就绪：http://$SERVICE_HOST:$SERVICE_PORT/health"
+    else
+      warn "预热超时（${WARMUP_TIMEOUT}s）。看日志：$SCRIPT_DIR/logs/engine.log"
+    fi
+    bash "$SCRIPT_DIR/run.sh" stop >/dev/null 2>&1 || true
+  else
+    warn "后台启动失败，跳过预热。可手动执行 ./run.sh 查看报错"
+  fi
+fi
+
+# --------------------------------------------------------------- 4. systemd
+if [ "$DO_SYSTEMD" = "1" ]; then
+  id -u "$SERVICE_USER" >/dev/null 2>&1 || die "运行用户不存在：$SERVICE_USER"
+  SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
+  UNIT_PATH="/etc/systemd/system/ocr-engine.service"
+  TMP_UNIT="$(mktemp)"
+  trap 'rm -f "$TMP_UNIT"' EXIT
+
+  cat >"$TMP_UNIT" <<EOF
+[Unit]
+Description=PaddleOCR 边车（OCR 识别引擎）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory="$SCRIPT_DIR"
+Environment="PATH=$VENV_DIR/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=OCR_LANG=${OCR_LANG:-ch}
+Environment=OCR_ENABLE_MKLDNN=${OCR_ENABLE_MKLDNN:-1}
+Environment=OCR_ENABLE_TABLE=${OCR_ENABLE_TABLE:-0}
+Environment=OCR_ENABLE_SEAL=${OCR_ENABLE_SEAL:-0}
+Environment=OCR_SEAL_STRATEGY=${OCR_SEAL_STRATEGY:-color}
+Environment=OCR_SEAL_LIGHT=${OCR_SEAL_LIGHT:-0}
+Environment=OCR_NO_SEAL_WARMUP=${OCR_NO_SEAL_WARMUP:-0}
+Environment=OCR_DET_LIMIT=${OCR_DET_LIMIT:-960}
+ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port $SERVICE_PORT
+Restart=on-failure
+RestartSec=5
+# 模型加载 + 下载可能较慢，放宽启动超时
+TimeoutStartSec=600
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  info "写入 $UNIT_PATH（用户 $SERVICE_USER，$SERVICE_HOST:$SERVICE_PORT）"
+  $SUDO install -m 0644 "$TMP_UNIT" "$UNIT_PATH"
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now ocr-engine
+  sleep 2
+  $SUDO systemctl --no-pager --lines=5 status ocr-engine || true
+  info "日志：journalctl -u ocr-engine -f"
+  if [ "$SERVICE_USER" != "$(id -un)" ]; then
+    warn "模型缓存位于 $SERVICE_USER 的 ~/.paddlex，若上面预热是以 $(id -un) 跑的，服务首次请求会重新下载"
+  fi
+fi
+
+cat <<EOF
+
+  启动前台   ./run.sh
+  后台启动   ./run.sh start     （日志 logs/engine.log）
+  健康检查   curl http://$SERVICE_HOST:$SERVICE_PORT/health
+  停止       ./run.sh stop
+  重启       ./run.sh restart
+EOF
+info "完成"
