@@ -24,6 +24,21 @@ public final class FieldUtils {
             "[\\s\\u00A0\\u00B7\\u2022\\u2027\\u2219\\u22C5\\u3002\\u30FB\\uFF61\\uFF65\\uFF0E\\uFF0D"
                     + "\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015.\\-_~]+");
 
+    /** 号牌首字：省份简称 + 使领馆。 */
+    public static final String PLATE_PROVINCE = "京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领";
+
+    /**
+     * 号牌主体（省份简称之后的部分）：第 2 位是发牌机关代号，只可能是字母，
+     * 但保留 O（公安专段「O 牌」，如 {@code 鲁O12345}）；序号 4~6 位，不含 I、O。
+     */
+    private static final String PLATE_BODY = "[A-HJ-PZ][A-HJ-NP-Z0-9]{4,6}";
+
+    /**
+     * 号牌扫描正则：第 2 位额外接受数字 0，先宽松取出候选，再用
+     * {@link #repairPlateSecondDigit(String)} 校正 {@code 鲁05N555 → 鲁O5N555}。
+     */
+    public static final String PLATE_SCAN_REGEX = "[" + PLATE_PROVINCE + "][A-HJ-PZ0][A-HJ-NP-Z0-9]{4,6}";
+
     private static final int[] CREDIT_WEIGHTS = {1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28};
     private static final String CREDIT_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY";
     private static final int[] ID_WEIGHTS = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
@@ -301,8 +316,23 @@ public final class FieldUtils {
 
     public static boolean isValidPlate(String plate) {
         return plate != null && stripPlateSeparators(plate).matches(
-                "[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]"
-                        + "[A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}");
+                "[" + PLATE_PROVINCE + "]" + PLATE_BODY);
+    }
+
+    /**
+     * 修正第 2 位（发牌机关代号）被认成数字 0 的号牌。
+     * <p>
+     * 发牌机关代号只可能是字母，而号牌字体里 {@code O} 与 {@code 0} 几乎同形，
+     * OCR 常把公安专段的 {@code 鲁O5N555} 认成 {@code 鲁05N555}。
+     * 这里只做 {@code 0 → O} 这一种高置信度映射，其余数字不猜（{@code 1} 可能对应 I/J/L 等多种情形）。
+     * 校正后会重新校验，不合法则原样返回。
+     */
+    public static String repairPlateSecondDigit(String plate) {
+        if (plate == null || plate.length() < 6 || plate.charAt(1) != '0') {
+            return plate;
+        }
+        String repaired = plate.charAt(0) + "O" + plate.substring(2);
+        return isValidPlate(repaired) ? repaired : plate;
     }
 
     /**

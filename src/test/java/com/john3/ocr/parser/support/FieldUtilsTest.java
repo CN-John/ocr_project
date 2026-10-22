@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FieldUtilsTest {
@@ -25,7 +26,10 @@ class FieldUtilsTest {
     void validatesIdCard() {
         assertTrue(FieldUtils.isValidIdCard("110101199003071233"));
         assertFalse(FieldUtils.isValidIdCard("110101199003071234"));
-        assertTrue(FieldUtils.isValidIdCard("11010119900307123x"));
+        // 校验位为 X 的样例（原样例 11010119900307123x 校验位应为 3，属测试数据错误）
+        assertTrue(FieldUtils.isValidIdCard("11010119900307125X"));
+        // 末位 x 小写同样接受
+        assertTrue(FieldUtils.isValidIdCard("11010119900307125x"));
     }
 
     @Test
@@ -59,5 +63,18 @@ class FieldUtilsTest {
         assertEquals("川A88888", FieldUtils.stripPlateSeparators("川 A · 88888"));
         assertEquals("川A88888", FieldUtils.stripPlateSeparators("川A•88888"));
         assertEquals("", FieldUtils.stripPlateSeparators(null));
+    }
+
+    @Test
+    void repairsPlateSecondDigitMisreadAsZero() {
+        // 发牌机关代号只能是字母，0 只可能来自 O（公安专段「O 牌」）
+        assertEquals("鲁O5N555", FieldUtils.repairPlateSecondDigit("鲁05N555"));
+        assertTrue(FieldUtils.isValidPlate("鲁O5N555"));
+        // 本身合法的号牌不动
+        assertEquals("鲁O12345", FieldUtils.repairPlateSecondDigit("鲁O12345"));
+        assertEquals("京A12345", FieldUtils.repairPlateSecondDigit("京A12345"));
+        // 其它位置的 0 不是发牌机关代号，不猜
+        assertEquals("京A01234", FieldUtils.repairPlateSecondDigit("京A01234"));
+        assertNull(FieldUtils.repairPlateSecondDigit(null));
     }
 }

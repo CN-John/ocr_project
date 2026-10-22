@@ -4,12 +4,15 @@ import com.john3.ocr.model.RawOcrResult;
 import com.john3.ocr.parser.ParseOptions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static com.john3.ocr.parser.support.WordFactory.line;
 import static com.john3.ocr.parser.support.WordFactory.raw;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BankCardAndPlateParserTest {
 
@@ -56,6 +59,31 @@ class BankCardAndPlateParserTest {
         Map<String, Object> fields = new VehiclePlateParser().parse(raw, ParseOptions.defaults());
 
         assertEquals("川A88888", fields.get("plateNumber"));
+    }
+
+    @Test
+    void repairsPlateSecondDigitMisreadAsZero() {
+        // 发牌机关代号只可能是字母，OCR 把 O 认成 0：鲁O5N555 → 鲁05N555
+        RawOcrResult raw = raw(line("鲁05N555"), line("modiauto.com.cn"));
+        List<String> warnings = new ArrayList<>();
+
+        Map<String, Object> fields = new VehiclePlateParser().parse(raw,
+                ParseOptions.defaults().setWarningSink(warnings::add));
+
+        assertEquals("鲁O5N555", fields.get("plateNumber"));
+        // 校正过的号牌置信度封顶 0.6，提示人工复核
+        assertEquals(0.6, ((Number) fields.get("confidence")).doubleValue(), 0.001);
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("鲁O5N555")));
+    }
+
+    @Test
+    void keepsAlreadyLegalPlateO() {
+        // 公安专段「O 牌」本身合法，不能被当成错误
+        RawOcrResult raw = raw(line("鲁O12345"));
+
+        Map<String, Object> fields = new VehiclePlateParser().parse(raw, ParseOptions.defaults());
+
+        assertEquals("鲁O12345", fields.get("plateNumber"));
     }
 
     @Test

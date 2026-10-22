@@ -251,7 +251,9 @@ curl -X POST http://localhost:8089/api/v1/ocr/recognize \
 
 - `pages`：通用原始结果，任何调用方都可直接消费。
 - `fields`：按 `docType` 抽取的结构化字段，未识别为 `null`。
-- `warnings`：降级、页数截断、单页失败、字段为空等提示。
+- `warnings`：降级、页数截断、单页失败、字段为空、**字段被校正**等提示。
+  例：号牌第 2 位被认成数字 `0` 时会校正为公安专段「O 牌」并给出一条提示，
+  同时 `fields.confidence` 封顶 `0.6`，提示原图需要复核。
 - `elapsedSeconds`：整次识别墙钟耗时，秒，两位小数。
 
 只要字段、不要 words 明细时，用更轻的 `/summary`（见 §5.5）。

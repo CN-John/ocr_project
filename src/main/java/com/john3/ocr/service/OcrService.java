@@ -223,7 +223,8 @@ public class OcrService {
         try {
             ParseOptions options = ParseOptions.defaults()
                     .setMinConfidence(params.getMinConfidence())
-                    .setExtra(params.getExtra());
+                    .setExtra(params.getExtra())
+                    .setWarningSink(warnings::add);
             return parserRegistry.parse(docType, raw, options);
         } catch (OcrException ex) {
             throw ex;
