@@ -76,6 +76,19 @@
                 <configuration>
                     <mainClass>com.john3.OcrProjectApplication</mainClass>
                 </configuration>
+                <!--
+                  本项目用 dependencyManagement 导入 spring-boot-dependencies，没有继承
+                  spring-boot-starter-parent，因此 repackage 不会自动绑定到 package 阶段。
+                  少了这段，mvn package 只会产出普通瘦 jar，java -jar 报「没有主清单属性」。
+                -->
+                <executions>
+                    <execution>
+                        <id>repackage</id>
+                        <goals>
+                            <goal>repackage</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

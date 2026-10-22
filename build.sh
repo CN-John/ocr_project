@@ -82,5 +82,27 @@ JAR="$(ls -1t "$ROOT"/target/*.jar 2>/dev/null | grep -v -e '-sources\.jar$' -e 
 
 SIZE="$(du -h "$JAR" | cut -f1)"
 info "产物 $JAR（$SIZE）"
+
+# 必须是可执行 jar（含 BOOT-INF 与 Main-Class），否则 java -jar 会报「没有主清单属性」
+JAR_TOOL="${JAVA_BIN%java}jar"
+jar_entries() {
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -Z1 "$1" 2>/dev/null
+  elif command -v "$JAR_TOOL" >/dev/null 2>&1; then
+    "$JAR_TOOL" tf "$1" 2>/dev/null
+  fi
+}
+ENTRIES="$(jar_entries "$JAR" || true)"
+case "$ENTRIES" in
+  "") info "跳过产物结构检查（未找到 unzip / jar 命令）" ;;
+  *"BOOT-INF/"*)
+    case "$ENTRIES" in
+      *"META-INF/MANIFEST.MF"*) info "产物结构正常：可执行 jar（BOOT-INF + MANIFEST）" ;;
+      *) die "产出的 jar 缺少 MANIFEST.MF" ;;
+    esac
+    ;;
+  *) die "产出的 jar 不是可执行 jar（缺少 BOOT-INF）。检查 pom.xml 里 spring-boot-maven-plugin 是否绑定了 repackage" ;;
+esac
+
 info "启动：./start.sh          后台：./start.sh start"
 info "上传：scp \"$JAR\" user@server:/tmp/"

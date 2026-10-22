@@ -804,6 +804,7 @@ curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
 | 8089 外部访问不通 | `firewall-cmd --list-ports` 确认 8089/tcp 已放行 |
 | 找不到日志 / `error.log` 是空的 | 后台模式看 `logs/app.log`；`error.log` 只收 ERROR（没出现 ERROR 时不会生成）；systemd 看 `journalctl -u ocr-service` |
 | `import paddle` 报 `GLIBC_2.xx not found` | Python/系统过旧，Rocky 8 需 ≥ 8.6，建议直接上 Rocky 9 |
+| `java -jar` 报「没有主清单属性」 | jar 是普通瘦 jar，`spring-boot-maven-plugin` 的 `repackage` 没执行；确认 pom.xml 中该插件绑定了 `repackage`，并重新 `./build.sh` |
 
 #### 升级
 
