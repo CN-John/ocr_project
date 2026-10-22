@@ -153,8 +153,9 @@ SealRecognition(
 从而去掉了自研里最容易出错的三段——**极坐标展开、断口切点、镜像翻转**。
 
 ```bash
-# Linux 服务器上（务必开 mkldnn，Windows 上因 PIR 缺陷只能关）
-export OCR_ENABLE_MKLDNN=1
+# oneDNN 默认关闭：Paddle 3.x 的 PIR + oneDNN 组合在部分 CPU（实测 Xeon Gold 5115）上
+# 首次推理就抛 ConvertPirAttribute2RuntimeAttribute，导致整机所有请求 500。
+# 确认本机 CPU 没问题再开：export OCR_ENABLE_MKLDNN=1
 export OCR_SEAL_STRATEGY=both        # color 先跑，读不出再上模型
 python -m uvicorn app:app --host 127.0.0.1 --port 8100
 ```
@@ -198,10 +199,12 @@ curl -X POST http://localhost:8089/api/v1/ocr/recognize \
   -F "file=@你的图片.jpg" -F "docType=business_license"
 ```
 
-> **Windows 已知问题**：Paddle 3.x 在 Windows 上默认开启 oneDNN，会抛
-> `NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support ...`，接口返回 500。
-> 边车默认已关闭（`OCR_ENABLE_MKLDNN=0`）。Linux 部署想换性能可设 `OCR_ENABLE_MKLDNN=1`；
-> 若开启后报同样错误，说明该平台 oneDNN 不可用，保持关闭即可。
+> **oneDNN 已知问题（Windows 与部分 Linux CPU）**：Paddle 3.x 开启 oneDNN 后会抛
+> `NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，
+> 边车返回 500、Java 侧表现为「引擎 http 识别失败: 识别引擎 HTTP 500」。边车默认已关闭
+> （`OCR_ENABLE_MKLDNN=0`）。实测 Xeon Gold 5115 在 Linux 上同样会触发，所以**不要想当然在服务器上打开**；
+> 打开后若命中该缺陷，`app.py` 会自动关掉 oneDNN、重建引擎并重试一次（`/health` 里
+> `mkldnn` 会变 false，日志有一条 `检测到 oneDNN 兼容性问题`）。
 
 ## 5. 接口
 
@@ -677,8 +680,9 @@ sudo systemctl status ocr-engine
 ```
 
 环境变量（`run.sh` 与自动生成的 systemd unit 都读）：`OCR_ENGINE_HOST`、`OCR_ENGINE_PORT`、`OCR_WORKERS`、
-`OCR_ENABLE_MKLDNN`、`OCR_SEAL_STRATEGY` 等，完整清单见 `app.py` 文件头注释。与 Windows 只有一处默认值差异：
-**`OCR_ENABLE_MKLDNN` 在 Linux 上默认 `1`**（oneDNN 可用，明显更快），`run.bat` 因 Windows 的 PIR 缺陷默认 `0`。
+`OCR_ENABLE_MKLDNN`、`OCR_SEAL_STRATEGY` 等，完整清单见 `app.py` 文件头注释。默认值与 Windows 一致：
+**`OCR_ENABLE_MKLDNN=0`**——oneDNN 在部分 Xeon（实测 Gold 5115）上会让 Paddle 3.x 直接抛
+`ConvertPirAttribute2RuntimeAttribute`，服务全量 500；需要性能时手动设 `1`，命中缺陷会自动降级。
 
 注意事项：
 
@@ -804,6 +808,7 @@ curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
 | 8089 外部访问不通 | `firewall-cmd --list-ports` 确认 8089/tcp 已放行 |
 | 找不到日志 / `error.log` 是空的 | 后台模式看 `logs/app.log`；`error.log` 只收 ERROR（没出现 ERROR 时不会生成）；systemd 看 `journalctl -u ocr-service` |
 | `import paddle` 报 `GLIBC_2.xx not found` | Python/系统过旧，Rocky 8 需 ≥ 8.6，建议直接上 Rocky 9 |
+| 边车日志 / Java 日志出现 `ConvertPirAttribute2RuntimeAttribute not support` | Paddle 3.x 的 PIR + oneDNN 缺陷（Xeon Gold 5115 等 CPU 会触发）；设 `OCR_ENABLE_MKLDNN=0` 重启边车，`/health` 里 `mkldnn` 应为 `false` |
 | `java -jar` 报「没有主清单属性」 | jar 是普通瘦 jar，`spring-boot-maven-plugin` 的 `repackage` 没执行；确认 pom.xml 中该插件绑定了 `repackage`，并重新 `./build.sh` |
 
 #### 升级

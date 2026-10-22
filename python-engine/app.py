@@ -6,8 +6,10 @@ PaddleOCR 边车服务：Java 平台通过 HTTP 调用本服务，引擎与 JVM 
 
 可选环境变量：
     OCR_LANG=ch         默认语言
-    OCR_ENABLE_MKLDNN=0 是否启用 oneDNN 加速（Windows + Paddle 3.x 下会报
-                        ConvertPirAttribute2RuntimeAttribute，默认关闭）
+    OCR_ENABLE_MKLDNN=0 是否启用 oneDNN 加速。默认关闭：Windows 与部分 Linux CPU
+                        （实测 Xeon Gold 5115）在 Paddle 3.x 的 PIR + oneDNN 组合下会抛
+                        ConvertPirAttribute2RuntimeAttribute 导致整机 500。
+                        开启后若命中该缺陷，服务会自动关掉 oneDNN 重建引擎并重试一次。
     OCR_ENABLE_TABLE=0  是否启用 PP-StructureV3 表格识别（首次使用会下载模型）
     OCR_ENABLE_SEAL=0   是否启用 PP-StructureV3 印章通道（仅 structure / both 策略需要）。
                        color 策略默认就可用，不需要打开本开关——印章是否识别由请求里的
@@ -51,9 +53,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("ocr-engine")
 
 DEFAULT_LANG = os.getenv("OCR_LANG", "ch")
-# Paddle 3.x 在 Windows 上开启 oneDNN 会抛
+# Paddle 3.x 开启 oneDNN 后，Windows 与部分 Linux CPU 会抛
 # NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support ...
-# 默认关闭；Linux 部署可设 OCR_ENABLE_MKLDNN=1 换取性能。
+# 默认关闭；确认本机 CPU 没问题再设 OCR_ENABLE_MKLDNN=1 换性能（命中缺陷会自动降级）。
 ENABLE_MKLDNN = os.getenv("OCR_ENABLE_MKLDNN", "0").lower() in ("1", "true", "yes")
 ENABLE_TABLE = os.getenv("OCR_ENABLE_TABLE", "0").lower() in ("1", "true", "yes")
 ENABLE_SEAL = os.getenv("OCR_ENABLE_SEAL", "0").lower() in ("1", "true", "yes")
@@ -82,8 +84,8 @@ async def lifespan(_: FastAPI):
     get_ocr(DEFAULT_LANG)
     try:
         dummy = np.zeros((64, 64, 3), dtype=np.uint8)
-        get_ocr(DEFAULT_LANG).predict(dummy)
-        logger.info("PaddleOCR 模型预热完成，服务就绪")
+        predict_with_fallback(lambda: get_ocr(DEFAULT_LANG).predict(dummy))
+        logger.info("PaddleOCR 模型预热完成，服务就绪（mkldnn=%s）", mkldnn_enabled())
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型预热失败（可忽略，首次真实请求时再加载）: %s", exc)
 
@@ -119,6 +121,43 @@ _ocr_engines: Dict[str, Any] = {}
 _structure_pipes: Dict[str, Any] = {}
 _seal_model_pipes: Dict[str, Any] = {}
 
+# 运行期降级开关：Paddle 3.x 在部分 CPU（如 Xeon Gold 5115）上开启 oneDNN 后，
+# 首次推理直接抛 NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support
+# [pir::ArrayAttribute<pir::DoubleAttribute>]。命中后自动关掉 oneDNN、重建引擎并重试一次，
+# 否则整台机器上所有请求都会 500。
+PIR_MKLDNN_MARKER = "ConvertPirAttribute2RuntimeAttribute"
+_mkldnn_disabled = False
+
+
+def mkldnn_enabled() -> bool:
+    """当前是否启用 oneDNN：既要环境变量打开，又要没在运行期被降级关掉。"""
+    return ENABLE_MKLDNN and not _mkldnn_disabled
+
+
+def _disable_mkldnn(reason: str) -> None:
+    """关掉 oneDNN 并清空已加载引擎，使下一次调用按 enable_mkldnn=False 重建。"""
+    global _mkldnn_disabled
+    with _lock:
+        if _mkldnn_disabled:
+            return
+        _mkldnn_disabled = True
+        _ocr_engines.clear()
+        _structure_pipes.clear()
+        _seal_model_pipes.clear()
+        logger.error("检测到 oneDNN 兼容性问题，已自动关闭 oneDNN 并重建引擎（本次请求会重新加载模型）: %s", reason)
+
+
+def predict_with_fallback(call):
+    """执行一次推理；若命中 PIR + oneDNN 缺陷，降级重试一次。"""
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001
+        if _mkldnn_disabled or PIR_MKLDNN_MARKER not in str(exc):
+            raise
+        _disable_mkldnn(str(exc)[:300])
+        return call()
+
+
 
 class OcrRequest(BaseModel):
     image: str
@@ -147,13 +186,13 @@ def get_ocr(language: str):
             if language not in _ocr_engines:
                 from paddleocr import PaddleOCR
 
-                logger.info("初始化 PaddleOCR 模型 lang=%s mkldnn=%s det_limit=%s", language, ENABLE_MKLDNN, DET_LIMIT)
+                logger.info("初始化 PaddleOCR 模型 lang=%s mkldnn=%s det_limit=%s", language, mkldnn_enabled(), DET_LIMIT)
                 kwargs: Dict[str, Any] = dict(
                     lang=language,
                     use_doc_orientation_classify=False,
                     use_doc_unwarping=False,
                     use_textline_orientation=False,
-                    enable_mkldnn=ENABLE_MKLDNN,
+                    enable_mkldnn=mkldnn_enabled(),
                 )
                 if DET_LIMIT > 0:
                     kwargs.update(text_det_limit_side_len=DET_LIMIT, text_det_limit_type="max")
@@ -168,14 +207,14 @@ def get_structure(language: str):
             if key not in _structure_pipes:
                 from paddleocr import PPStructureV3
 
-                logger.info("初始化 PP-StructureV3 lang=%s seal=%s mkldnn=%s light=%s", language, ENABLE_SEAL, ENABLE_MKLDNN, SEAL_LIGHT)
+                logger.info("初始化 PP-StructureV3 lang=%s seal=%s mkldnn=%s light=%s", language, ENABLE_SEAL, mkldnn_enabled(), SEAL_LIGHT)
                 kwargs: Dict[str, Any] = dict(
                     lang=language,
                     use_doc_orientation_classify=False,
                     use_doc_unwarping=False,
                     use_table_recognition=ENABLE_TABLE,
                     use_seal_recognition=ENABLE_SEAL,
-                    enable_mkldnn=ENABLE_MKLDNN,
+                    enable_mkldnn=mkldnn_enabled(),
                 )
                 if SEAL_LIGHT:
                     # 内存优化：用轻量 PP-OCRv6_medium 替换默认的 server 级大模型，
@@ -565,14 +604,14 @@ def get_seal_model(language: str):
                 from paddleocr import SealRecognition
 
                 logger.info("初始化印章模型管道 lang=%s det=%s mkldnn=%s",
-                            language, SEAL_MODEL_DET, ENABLE_MKLDNN)
+                            language, SEAL_MODEL_DET, mkldnn_enabled())
                 _seal_model_pipes[language] = SealRecognition(
                     use_doc_orientation_classify=False,
                     use_doc_unwarping=False,
                     use_layout_detection=False,
                     seal_text_detection_model_name=SEAL_MODEL_DET,
                     text_recognition_model_name="PP-OCRv6_medium_rec",
-                    enable_mkldnn=ENABLE_MKLDNN,
+                    enable_mkldnn=mkldnn_enabled(),
                 )
     return _seal_model_pipes[language]
 
@@ -819,8 +858,8 @@ def detect_seals(image: np.ndarray, language: str) -> List[Dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001
             logger.warning("印章(model) 识别失败: %s", exc)
     if not seals and ENABLE_SEAL and SEAL_STRATEGY in ("structure", "both"):
-        structure = get_structure(language)
-        for page in structure.predict(image) or []:
+        pages = predict_with_fallback(lambda: list(get_structure(language).predict(image) or []))
+        for page in pages:
             seals.extend(parse_seals(page))
     return seals
 
@@ -831,7 +870,7 @@ def recognize(request: OcrRequest) -> Dict[str, Any]:
     image = decode_image(request.image)
     height, width = image.shape[:2]
     try:
-        result = get_ocr(request.language).predict(image)
+        result = predict_with_fallback(lambda: get_ocr(request.language).predict(image))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -895,5 +934,7 @@ def health() -> Dict[str, Any]:
         "sealStructureEnabled": ENABLE_SEAL,
         "sealStrategy": SEAL_STRATEGY,
         "sealModelDet": SEAL_MODEL_DET if SEAL_STRATEGY in ("model", "both") else None,
+        "mkldnn": mkldnn_enabled(),
+        "mkldnnRequested": ENABLE_MKLDNN,
         "loadedLanguages": list(_ocr_engines.keys()),
     }

@@ -281,7 +281,7 @@ Group=$SERVICE_GROUP
 WorkingDirectory="$SCRIPT_DIR"
 Environment="PATH=$VENV_DIR/bin:/usr/local/bin:/usr/bin:/bin"
 Environment=OCR_LANG=${OCR_LANG:-ch}
-Environment=OCR_ENABLE_MKLDNN=${OCR_ENABLE_MKLDNN:-1}
+Environment=OCR_ENABLE_MKLDNN=${OCR_ENABLE_MKLDNN:-0}
 Environment=OCR_ENABLE_TABLE=${OCR_ENABLE_TABLE:-0}
 Environment=OCR_ENABLE_SEAL=${OCR_ENABLE_SEAL:-0}
 Environment=OCR_SEAL_STRATEGY=${OCR_SEAL_STRATEGY:-color}

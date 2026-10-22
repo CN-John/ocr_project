@@ -16,7 +16,8 @@
 #   OCR_ENGINE_HOST=127.0.0.1  监听地址；跨机部署改 0.0.0.0 或内网 IP
 #   OCR_ENGINE_PORT=8100       监听端口
 #   OCR_WORKERS=1              进程数；>1 时每个进程各加载一份模型，内存按倍数增长
-#   OCR_ENABLE_MKLDNN=1        oneDNN 加速，Linux 默认开（Windows 因 PIR 缺陷只能关）
+#   OCR_ENABLE_MKLDNN=0        oneDNN 加速，默认关（Paddle 3.x 的 PIR + oneDNN 在部分
+#                              CPU 上直接 500；确认本机没问题再设 1）
 # 其余 OCR_* 开关见 app.py 文件头注释。
 # =============================================================================
 set -euo pipefail
@@ -32,7 +33,7 @@ PID_FILE="$LOG_DIR/engine.pid"
 : "${OCR_ENGINE_PORT:=8100}"
 : "${OCR_WORKERS:=1}"
 : "${OCR_LANG:=ch}"
-: "${OCR_ENABLE_MKLDNN:=1}"
+: "${OCR_ENABLE_MKLDNN:=0}"
 : "${OCR_ENABLE_TABLE:=0}"
 : "${OCR_ENABLE_SEAL:=0}"
 : "${OCR_SEAL_LIGHT:=0}"
