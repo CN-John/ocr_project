@@ -62,8 +62,15 @@ public class OcrService {
         this.objectMapper = objectMapper;
     }
 
-    public RecognizeResponse recognize(byte[] data, String fileName, String contentType,
-                                       String docTypeParam, String paramsJson, String requestId) {
+    /**
+     * 供 HTTP 层使用的入口：params 是 JSON 字符串，解析后走
+     * {@link #recognize(byte[], String, String, String, RecognizeParams, String)}。
+     * <p>
+     * 不叫 {@code recognize} 是为了避免与解析后的重载在传 {@code null} 时产生歧义
+     * （两个重载仅第 5 个参数类型不同，字面量 {@code null} 会同时匹配）。
+     */
+    public RecognizeResponse recognizeJson(byte[] data, String fileName, String contentType,
+                                           String docTypeParam, String paramsJson, String requestId) {
         return recognize(data, fileName, contentType, docTypeParam,
                 RecognizeParams.fromJson(paramsJson, objectMapper), requestId);
     }

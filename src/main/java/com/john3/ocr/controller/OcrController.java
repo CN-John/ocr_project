@@ -75,7 +75,7 @@ public class OcrController {
                                        @RequestParam(value = "docType", required = false) String docType,
                                        @RequestParam(value = "params", required = false) String params)
             throws IOException {
-        return ocrService.recognize(file.getBytes(), file.getOriginalFilename(), file.getContentType(),
+        return ocrService.recognizeJson(file.getBytes(), file.getOriginalFilename(), file.getContentType(),
                 docType, params, null);
     }
 
@@ -122,7 +122,7 @@ public class OcrController {
         for (MultipartFile file : files) {
             String fileName = file.getOriginalFilename();
             try {
-                RecognizeResponse result = ocrService.recognize(file.getBytes(), fileName,
+                RecognizeResponse result = ocrService.recognizeJson(file.getBytes(), fileName,
                         file.getContentType(), docType, params, null);
                 response.getItems().add(new BatchResponse.BatchItem(fileName, "200", "success", result));
                 response.setSuccess(response.getSuccess() + 1);

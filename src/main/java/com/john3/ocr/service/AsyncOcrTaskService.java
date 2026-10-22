@@ -57,7 +57,7 @@ public class AsyncOcrTaskService {
             long start = System.currentTimeMillis();
             task.setStatus("RUNNING");
             try {
-                RecognizeResponse response = ocrService.recognize(
+                RecognizeResponse response = ocrService.recognizeJson(
                         data, fileName, contentType, docType, paramsJson, requestId);
                 task.setResult(response);
                 task.setElapsedSeconds(
