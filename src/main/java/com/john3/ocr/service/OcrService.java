@@ -204,10 +204,17 @@ public class OcrService {
     }
 
     /**
-     * 逐页识别。单页时直接串行；多页（PDF）时并行提交，仍按页序汇总。
+     * 逐页识别。单页（绝大多数同步请求）直接在请求线程上跑；多页（PDF）才提交到池里并行，仍按页序汇总。
      * <p>
-     * 并行度由池子大小限制，真正能同时打到边车的数量由 {@code InFlightGuard} 收口，
-     * 所以这里多提交一些任务不会把边车压垮，只会在池子里排队。
+     * 单页为什么不进池：池子的队列（{@code queue-capacity}，默认 32）**没有超时**，
+     * 请求一旦排进队列就在那里干等，根本走不到 {@code InFlightGuard} 的
+     * {@code tryAcquire(acquireTimeoutMs)}，于是过载时既拿不到 503 快速失败，
+     * 又一直占着 Tomcat 线程——实测 16 并发单图时有 12 个请求在队列里躺满 180 秒、
+     * 最终以客户端超时（状态码 0）收场，而 engineRejected 一个都没有。
+     * 走内联后每个请求直接面对闸门：5 秒拿不到槽位就 503，不占线程傻等。
+     * <p>
+     * 多页保留池子是因为一个 PDF 本来就要跑 N 批，并行是它的固有收益；
+     * 并行度由池子大小限制，真正能同时打到边车的数量由 {@code InFlightGuard} 收口。
      * <p>
      * 容量不足（503）时整单失败而不是记一条 warning：那是全机过载，
      * 把半截结果当成功返回会更难排查。
@@ -215,6 +222,19 @@ public class OcrService {
     private RawOcrResult recognizePages(List<OcrImage> images, EngineOptions options, Set<String> warnings) {
         RawOcrResult aggregated = new RawOcrResult();
         aggregated.setEngine(engineRouter.primaryName());
+
+        if (images.size() == 1) {
+            OcrImage image = images.get(0);
+            RawOcrResult pageResult = engineRouter.recognize(image, options);
+            aggregated.setEngine(pageResult.getEngine());
+            warnings.addAll(pageResult.getWarnings());
+            for (PageResult page : pageResult.getPages()) {
+                page.setPageNo(image.getPageNo());
+                aggregated.getPages().add(page);
+            }
+            return aggregated;
+        }
+
         int failed = 0;
 
         List<Future<RawOcrResult>> futures = new ArrayList<>(images.size());

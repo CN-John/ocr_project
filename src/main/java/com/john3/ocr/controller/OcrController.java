@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -133,9 +134,16 @@ public class OcrController {
 
         // 文件级并行：多文件同时提交，结果按提交顺序回填，保证响应顺序与上传顺序一致。
         // 并发上限仍由 InFlightGuard 收口，这里只是不再让 10 个文件排成一列。
+        // 单文件不进池：池队列没有超时，排进去就绕开了 InFlightGuard 的 503 快速失败，
+        // 过载时会一直占着 Tomcat 线程干等（原因详见 OcrService#recognizePages 的注释）。
         List<Future<BatchResponse.BatchItem>> futures = new ArrayList<>(files.length);
         for (MultipartFile file : files) {
-            futures.add(batchExecutor.submit(() -> recognizeOne(file, docType, params, parentRequestId)));
+            if (files.length == 1) {
+                futures.add(CompletableFuture.completedFuture(
+                        recognizeOne(file, docType, params, parentRequestId)));
+            } else {
+                futures.add(batchExecutor.submit(() -> recognizeOne(file, docType, params, parentRequestId)));
+            }
         }
 
         for (int i = 0; i < futures.size(); i++) {
