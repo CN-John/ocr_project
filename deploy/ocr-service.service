@@ -15,13 +15,15 @@ Environment=SERVER_PORT=8089
 # ERROR 日志文件目录（logback-spring.xml 读 LOG_PATH；app.log 走 journal）
 Environment=LOG_PATH=/opt/ocr/logs
 # 边车地址（跨机部署改这里即可，代码不动）
-Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100
+# 端口数量必须与实际拉起的边车进程数一致（run.sh 默认 8100~8103），少写一路就白跑一个进程。
+Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
 # 鉴权开关：true 时 /api/** 需带 X-Api-Key
 Environment=OCR_SECURITY_ENABLED=false
 # ---------------------------------------------------------------- 并发
-# 全局在途识别上限，取边车进程数 × 每进程推理并发（略大 1~2 掩盖预处理空档）。
-# 4 个边车进程时取 6；压测拐点算法见 README §10.3。
-Environment=OCR_MAX_INFLIGHT=6
+# 全局在途识别上限，取边车进程数 × 每进程推理并发（4 × 1 = 4），不要多给：
+# 多给的请求拿不到推理槽位，只会在边车里排队，排队时间一样算进调用方延迟。
+# 抬高它不涨吞吐，只涨 P50。改边车进程数要同步改这里。压测拐点算法见 README §10.3。
+Environment=OCR_MAX_INFLIGHT=4
 # 拿不到槽位的等待上限，超时返回 503 而不是排到读超时
 Environment=OCR_ACQUIRE_TIMEOUT_MS=5000
 # 异步任务执行线程数，刻意小于 max-inflight，让同步请求优先
