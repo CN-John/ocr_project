@@ -79,7 +79,8 @@ DET_LIMIT = int(os.getenv("OCR_DET_LIMIT", "960"))
 # 否则轻则文字错乱、重则进程崩溃。想提高单机吞吐请加进程（OCR_WORKERS），不要调大这个数。
 INFER_CONCURRENCY = max(1, int(os.getenv("OCR_INFER_CONCURRENCY", "1") or "1"))
 # 拿不到推理槽位时最多等多久（秒）。超时直接 503，避免请求一直挂着把上游读超时。
-INFER_QUEUE_TIMEOUT = float(os.getenv("OCR_INFER_TIMEOUT", "120") or "120")
+# 60s 而不是 120s：实测单张 6s 时，120s 的排队上限会让调用方 P50 直接卡在 122s。
+INFER_QUEUE_TIMEOUT = float(os.getenv("OCR_INFER_TIMEOUT", "60") or "60")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):

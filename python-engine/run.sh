@@ -152,10 +152,10 @@ is_running() {
 # 表现是「有些请求 6s、有些 30s 甚至超时 500」，看起来像并发改造把性能改坏了，
 # 实际只是量到了冷启动。所以 start/restart 必须阻塞到 N 个进程都 ready 才算启动完成。
 wait_ready() {
-  local h
+  local h rc=0
   h="$(probe_host)"
   echo "[ocr-engine] 等待模型加载就绪（$OCR_WORKERS 个进程，最多 ${OCR_STARTUP_TIMEOUT}s）..."
-  "$PY" - "$h" "$OCR_ENGINE_PORT" "$OCR_WORKERS" "$OCR_STARTUP_TIMEOUT" <<'PY'
+  "$PY" - "$h" "$OCR_ENGINE_PORT" "$OCR_WORKERS" "$OCR_STARTUP_TIMEOUT" <<'PY' || rc=$?
 import json
 import sys
 import time
@@ -192,10 +192,31 @@ if len(seen) >= want:
     sys.exit(0)
 
 print(f"[ocr-engine] 警告：{timeout:.0f}s 内只等到 {len(seen)}/{want} 个进程就绪。"
-      f"服务可能仍在加载模型，现在压测会得到偏慢且无规律的结果；"
-      f"先用 ./run.sh logs 看加载进度。", file=sys.stderr)
+      f"服务可能仍在加载模型，现在压测会得到偏慢且无规律的结果。", file=sys.stderr)
 sys.exit(3)
 PY
+
+  if [ "$rc" -ne 0 ]; then
+    # 就绪进程数少于 worker 数只有两种可能：还在加载，或者进程已经死了。
+    # 数一下存活的子进程就能区分——死掉的那种等再久也不会变好，必须看日志。
+    local kids=""
+    if command -v pgrep >/dev/null 2>&1 && [ -f "$PID_FILE" ]; then
+      kids="$(pgrep -P "$(cat "$PID_FILE")" 2>/dev/null | wc -l | tr -d ' ')"
+    fi
+    echo "[ocr-engine] 诊断：" >&2
+    if [ -n "$kids" ]; then
+      if [ "$kids" -lt "$OCR_WORKERS" ]; then
+        echo "    存活子进程只有 $kids 个（应有 $OCR_WORKERS 个）——有 worker 启动时退出了，" \
+             "等下去也不会好，先看下面的报错" >&2
+      else
+        echo "    $kids 个子进程都还在，只是没就绪——多半卡在模型加载/下载" >&2
+      fi
+    fi
+    echo "    日志里的错误行（$LOG_FILE）：" >&2
+    grep -iE "error|traceback|exception|died|failed|killed" "$LOG_FILE" 2>/dev/null \
+      | tail -n 15 | sed 's/^/    /' >&2 || true
+  fi
+  return "$rc"
 }
 
 start_daemon() {

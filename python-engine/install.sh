@@ -309,6 +309,7 @@ Environment=OCR_DET_LIMIT=${OCR_DET_LIMIT:-960}
 # 每进程内同时只跑 $UNIT_INFER 个推理（Paddle predictor 非线程安全）
 Environment=OMP_NUM_THREADS=$UNIT_OMP
 Environment=OCR_INFER_CONCURRENCY=$UNIT_INFER
+Environment=OCR_INFER_TIMEOUT=${OCR_INFER_TIMEOUT:-60}
 ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port $SERVICE_PORT $UNIT_WORKER_FLAG
 Restart=on-failure
 RestartSec=5
