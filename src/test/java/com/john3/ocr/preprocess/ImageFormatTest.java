@@ -45,11 +45,11 @@ class ImageFormatTest {
     @Test
     void engineDecodabilityMatchesJdkGap() {
         assertTrue(ImageFormat.JPEG.isJdkDecodable());
-        assertTrue(ImageFormat.JPEG.isEngineDecodable());
+        assertFalse(ImageFormat.JPEG.isPassThrough());
         assertFalse(ImageFormat.WEBP.isJdkDecodable());
-        assertTrue(ImageFormat.WEBP.isEngineDecodable());
+        assertTrue(ImageFormat.WEBP.isPassThrough());
         assertFalse(ImageFormat.HEIC.isJdkDecodable());
-        assertFalse(ImageFormat.HEIC.isEngineDecodable());
+        assertFalse(ImageFormat.HEIC.isPassThrough());
     }
 
     private static byte[] ascii(String text) {

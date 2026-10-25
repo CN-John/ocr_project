@@ -18,11 +18,13 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.client.RestTemplate;
 
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -45,9 +47,17 @@ public class HttpOcrEngine implements OcrEngine {
     public HttpOcrEngine(OcrProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(properties.getEngine().getHttp().getConnectTimeoutMs());
-        factory.setReadTimeout(properties.getEngine().getHttp().getReadTimeoutMs());
+        // 用 JDK HttpClient 而不是 SimpleClientHttpRequestFactory：
+        // 后者底层是 HttpURLConnection，每次请求都要重新建连（没有连接池、keep-alive 形同虚设），
+        // 并发一上来 TCP 握手和 TIME_WAIT 就成了固定开销。HttpClient 自带连接池与复用。
+        // 并发上限由 InFlightGuard 保证，所以这里不需要再单独限制连接数。
+        HttpClient client = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofMillis(properties.getEngine().getHttp().getConnectTimeoutMs()))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(client);
+        factory.setReadTimeout(Duration.ofMillis(properties.getEngine().getHttp().getReadTimeoutMs()));
         this.restTemplate = new RestTemplate(factory);
     }
 

@@ -8,11 +8,13 @@ import com.john3.ocr.dto.OcrTask;
 import com.john3.ocr.dto.RecognizeResponse;
 import com.john3.ocr.dto.SummaryResponse;
 import com.john3.ocr.engine.EngineRouter;
+import com.john3.ocr.engine.InFlightGuard;
 import com.john3.ocr.model.PageResult;
 import com.john3.ocr.parser.DocTypes;
 import com.john3.ocr.parser.ParserRegistry;
 import com.john3.ocr.service.AsyncOcrTaskService;
 import com.john3.ocr.service.OcrService;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -30,6 +32,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 /**
  * 唯一对外入口：文件进、结构化数据出。
@@ -47,13 +52,19 @@ public class OcrController {
     private final AsyncOcrTaskService taskService;
     private final EngineRouter engineRouter;
     private final ParserRegistry parserRegistry;
+    private final InFlightGuard inFlightGuard;
+    private final ExecutorService batchExecutor;
 
     public OcrController(OcrService ocrService, AsyncOcrTaskService taskService,
-                         EngineRouter engineRouter, ParserRegistry parserRegistry) {
+                         EngineRouter engineRouter, ParserRegistry parserRegistry,
+                         InFlightGuard inFlightGuard,
+                         @Qualifier("batchExecutor") ExecutorService batchExecutor) {
         this.ocrService = ocrService;
         this.taskService = taskService;
         this.engineRouter = engineRouter;
         this.parserRegistry = parserRegistry;
+        this.inFlightGuard = inFlightGuard;
+        this.batchExecutor = batchExecutor;
     }
 
     /**
@@ -116,23 +127,40 @@ public class OcrController {
             throw new OcrException(ErrorCode.BAD_REQUEST, "请通过 files 字段上传至少一个文件");
         }
         BatchResponse response = new BatchResponse();
-        response.setRequestId(RequestContext.currentRequestId());
+        String parentRequestId = RequestContext.currentRequestId();
+        response.setRequestId(parentRequestId);
         response.setTotal(files.length);
 
+        // 文件级并行：多文件同时提交，结果按提交顺序回填，保证响应顺序与上传顺序一致。
+        // 并发上限仍由 InFlightGuard 收口，这里只是不再让 10 个文件排成一列。
+        List<Future<BatchResponse.BatchItem>> futures = new ArrayList<>(files.length);
         for (MultipartFile file : files) {
-            String fileName = file.getOriginalFilename();
+            futures.add(batchExecutor.submit(() -> recognizeOne(file, docType, params, parentRequestId)));
+        }
+
+        for (int i = 0; i < futures.size(); i++) {
+            String fileName = files[i].getOriginalFilename();
+            BatchResponse.BatchItem item;
             try {
-                RecognizeResponse result = ocrService.recognizeJson(file.getBytes(), fileName,
-                        file.getContentType(), docType, params, null);
-                response.getItems().add(new BatchResponse.BatchItem(fileName, "200", "success", result));
+                item = futures.get(i).get();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                futures.forEach(future -> future.cancel(true));
+                throw new OcrException(ErrorCode.INTERNAL_ERROR, "批量识别被中断");
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                if (cause instanceof OcrException
+                        && ((OcrException) cause).getErrorCode() == ErrorCode.SERVICE_BUSY) {
+                    futures.forEach(future -> future.cancel(true));
+                    throw (OcrException) cause;
+                }
+                item = new BatchResponse.BatchItem(fileName, ErrorCode.INTERNAL_ERROR.getCode(),
+                        "处理失败: " + cause.getMessage(), null);
+            }
+            response.getItems().add(item);
+            if ("200".equals(item.getCode())) {
                 response.setSuccess(response.getSuccess() + 1);
-            } catch (OcrException ex) {
-                response.getItems().add(new BatchResponse.BatchItem(fileName,
-                        ex.getErrorCode().getCode(), ex.getMessage(), null));
-                response.setFailed(response.getFailed() + 1);
-            } catch (Exception ex) {
-                response.getItems().add(new BatchResponse.BatchItem(fileName,
-                        ErrorCode.INTERNAL_ERROR.getCode(), "处理失败: " + ex.getMessage(), null));
+            } else {
                 response.setFailed(response.getFailed() + 1);
             }
         }
@@ -140,6 +168,23 @@ public class OcrController {
             response.setMsg(response.getSuccess() + " 个成功，" + response.getFailed() + " 个失败");
         }
         return response;
+    }
+
+    /** 批量里的单个文件：异常收敛成 BatchItem，不打断其余文件。 */
+    private BatchResponse.BatchItem recognizeOne(MultipartFile file, String docType,
+                                                 String params, String requestId) {
+        String fileName = file.getOriginalFilename();
+        try {
+            RecognizeResponse result = ocrService.recognizeJson(file.getBytes(), fileName,
+                    file.getContentType(), docType, params, requestId);
+            return new BatchResponse.BatchItem(fileName, "200", "success", result);
+        } catch (OcrException ex) {
+            return new BatchResponse.BatchItem(fileName,
+                    ex.getErrorCode().getCode(), ex.getMessage(), null);
+        } catch (IOException ex) {
+            return new BatchResponse.BatchItem(fileName,
+                    ErrorCode.INTERNAL_ERROR.getCode(), "读取上传文件失败: " + ex.getMessage(), null);
+        }
     }
 
     /**
@@ -187,6 +232,8 @@ public class OcrController {
         body.put("availableEngines", engineRouter.availableEngines());
         body.put("docTypes", DocTypes.list());
         body.put("runningTasks", taskService.runningTasks());
+        body.put("engineInFlight", inFlightGuard.inFlight());
+        body.put("engineMaxInFlight", inFlightGuard.maxConcurrent());
         body.put("time", System.currentTimeMillis());
         return body;
     }

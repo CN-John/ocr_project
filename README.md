@@ -399,9 +399,15 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
 | `ocr.limits.max-file-bytes` | 30MB | 业务侧文件上限 |
 | `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权 |
 | `ocr.rate-limit.*` | 20 QPS / 40 突发 | 按 API Key 或 IP 的令牌桶 |
-| `ocr.task.max-concurrent` | 2 | 异步任务并发 |
+| `ocr.engine.max-in-flight` | 6 | **全局识别并发上限**（同步/异步/批量/逐页共用） |
+| `ocr.engine.acquire-timeout-ms` | 5000 | 拿不到槽位的等待上限，超时 503 |
+| `ocr.parallel.page-pool-size` | 0 | PDF 逐页并行线程数，0 表示同 `max-in-flight` |
+| `ocr.parallel.batch-pool-size` | 3 | `/batch` 多文件并行线程数 |
+| `ocr.parallel.queue-capacity` | 32 | 池的排队上限，满了由提交线程自己跑 |
+| `ocr.task.max-concurrent` | 3 | 异步任务执行线程数（应小于 `max-in-flight`） |
 
-环境变量：`OCR_ENGINE_HTTP_BASEURL`、`OCR_SECURITY_ENABLED` 等（Spring 宽松绑定）。
+环境变量：`OCR_ENGINE_HTTP_BASEURL`、`OCR_SECURITY_ENABLED`、`OCR_MAX_INFLIGHT`、
+`OCR_ACQUIRE_TIMEOUT_MS`、`OCR_PAGE_POOL`、`OCR_BATCH_POOL`、`OCR_TASK_CONCURRENT` 等（Spring 宽松绑定）。
 
 边车开关：`OCR_ENABLE_TABLE=1`（表格，需 PP-StructureV3）。印章默认走 color 策略，无需开关；
 `OCR_ENABLE_SEAL=1` 仅在改用 `structure` / `both` 策略时才需要。
@@ -823,7 +829,91 @@ sudo systemctl restart ocr-engine ocr-service
 
 依赖没变就不用重跑 `install.sh`；`requirements.txt` 有改动时再执行一次第 4 步（`--no-warmup` 可跳过预热）。
 
-## 10. 生产注意事项
+## 10. 并发与容量
+
+### 10.1 一次识别实际能并行多少
+
+识别是 CPU-bound，而且**单个推理内部已经吃满多线程**（Paddle 默认按核数开线程），
+所以"把并发调大"不等于"吞吐变大"。真正决定吞吐的是：
+
+```
+吞吐上限 ≈ 边车进程数 × 每进程推理并发 ÷ 单张耗时
+```
+
+Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一收口**四条入口
+（`/recognize`、`/tasks`、`/batch`、PDF 逐页并行），所有调用都要先领一个槽位；
+领不到等 5s 仍无空位就返回 **503 SERVICE_BUSY**，而不是排队到 180s 读超时。
+
+取值建议：`max-in-flight ≈ OCR_WORKERS × OCR_INFER_CONCURRENCY`，可以略大 1~2
+（掩盖预处理空档），但不要按 CPU 核数拍。32 核机器默认 `4 进程 × 1 = 4~6`。
+
+### 10.2 边车侧
+
+`python-engine/run.sh` 不再写死单进程：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `OCR_WORKERS` | `nproc/8`，限 1~4 | 进程数。每个进程一份模型（约 1.5~2GB RSS） |
+| `OMP_NUM_THREADS` | `nproc / OCR_WORKERS` | 每进程推理线程数，保证 进程×线程 ≈ 核数 |
+| `OCR_INFER_CONCURRENCY` | 1 | 单进程内同时推理的请求数 |
+
+`OCR_INFER_CONCURRENCY` 默认 1 不是保守，是**必须**：Paddle 的 predictor 不是线程安全的，
+FastAPI 的同步端点跑在 40 线程池里，没有这层闸门时最多 40 个线程会同时进同一个 predictor，
+轻则文字错乱、重则进程崩。想提高吞吐请加进程，不要加这个数。
+
+32 核 / 251GB 的机器：`OCR_WORKERS=4`、`OMP_NUM_THREADS=8`（run.sh 自动算出来的就是这组）。
+
+注意多进程的代价：
+- **内存**：每进程一份模型，4 进程约 6~8GB RSS（模型缓存 `~/.paddlex` 共享，不会重复下载）；
+- **启动**：每个进程都要各自加载一遍模型，冷启动时间约为单进程的 N 倍
+  （`deploy/ocr-engine.service` 的 `TimeoutStartSec=600` 就是给这个留的余量）；
+- **改配置后必须整组重启**：`./run.sh restart` 会一起换掉所有 worker，不会出现新旧模型混跑。
+
+### 10.3 怎么定 `max-in-flight`
+
+不要猜，压测扫一遍：
+
+```bash
+# 每档 20 秒，依次跑 1/2/4/8/16/32 并发
+python-engine/.venv/bin/python api-test.py 你的图.jpg --sweep 20
+```
+
+输出形如：
+
+```
+ 并发      QPS      P50      P95      P99    成功率
+     1     0.66     1.51     1.60     1.62    100.0%
+     2     1.31     1.52     1.60     1.63    100.0%
+     4     2.40     1.66     1.90     2.05    100.0%
+     8     2.55     3.10     5.80     6.30    100.0%
+    16     2.58     6.10    11.80    13.20    100.0%
+```
+
+QPS 不再上涨、P99 开始陡增的那一档就是拐点（上面是 4 → 8 之间）。
+`max-in-flight` 取拐点**之前**的值；取到拐点之后只会让所有请求一起变慢，
+成功率看着还是 100%，但用户的体感已经从 1.5s 掉到 10s。
+
+压测脚本默认给每个线程一个独立的 `X-Api-Key`（令牌桶按 key 分桶），避免 20 QPS 的单桶限流
+掩盖真实能力；要专门测限流本身，加 `--respect-rate-limit`。
+
+### 10.4 已做的三处并行
+
+1. **PDF 逐页**：`OcrService.recognizePages` 并行提交、按 `pageNo` 回填，20 页文档从
+   20×1.5s 降到约 `20/6×1.5 + 1.5` 秒；
+2. **`/batch` 多文件**：独立线程池，不再一个文件接一个文件；
+3. **HTTP 连接**：`HttpOcrEngine` 换成 JDK `HttpClient`（连接池 + keep-alive），
+   不再每个请求新建 TCP。
+
+两个线程池**刻意分开**：批量任务若与页任务共池，批量线程会占着线程等自己提交的页任务，
+池满时互相等死。两池都用 `CallerRunsPolicy`，过载时只是变慢，不丢任务、不堆内存。
+
+### 10.5 还差什么（P2，暂未做）
+
+- 任务状态在内存里（`ConcurrentHashMap`），多实例部署要换 Redis；
+- 令牌桶是单实例内存态，多机需要在网关或 Redis 上做；
+- 边车再多就只能加机器（`ocr.engine.http.base-url` 指向 LB，但降级顺序与健康探测还没做多实例感知）。
+
+## 11. 生产注意事项
 
 1. **任务存储**：`AsyncOcrTaskService` 用内存 Map + TTL，多实例部署需替换为 Redis/DB（只改存储实现）。
 2. **限流**：令牌桶为单实例内存态，集群需网关限流或 Redis 计数。

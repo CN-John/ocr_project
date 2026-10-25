@@ -15,7 +15,12 @@
 # 环境变量（不设置则用下列默认值，导出后即生效）：
 #   OCR_ENGINE_HOST=127.0.0.1  监听地址；跨机部署改 0.0.0.0 或内网 IP
 #   OCR_ENGINE_PORT=8100       监听端口
-#   OCR_WORKERS=1              进程数；>1 时每个进程各加载一份模型，内存按倍数增长
+#   OCR_WORKERS=<自动>         进程数，不设置时按 CPU 核数自动取 nproc/8（限 1~4）。
+#                              >1 时每个进程各加载一份模型，内存按倍数增长（约 1.5~2GB/进程）。
+#                              单进程内的 Paddle predictor 不是线程安全的，所以扩吞吐靠进程，不靠线程。
+#   OMP_NUM_THREADS=<自动>     每个进程的推理线程数，默认 nproc / OCR_WORKERS，
+#                              保证 进程数 × 线程数 ≈ 核数，避免多进程各自开满核造成超订。
+#   OCR_INFER_CONCURRENCY=1    单进程内同时推理的请求数；只有确认模型线程安全时才调大
 #   OCR_ENABLE_MKLDNN=0        oneDNN 加速，默认关（Paddle 3.x 的 PIR + oneDNN 在部分
 #                              CPU 上直接 500；确认本机没问题再设 1）
 # 其余 OCR_* 开关见 app.py 文件头注释。
@@ -29,10 +34,29 @@ LOG_DIR="$SCRIPT_DIR/logs"
 LOG_FILE="$LOG_DIR/engine.log"
 PID_FILE="$LOG_DIR/engine.pid"
 
+_nproc() {
+  nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
+}
+
 : "${OCR_ENGINE_HOST:=127.0.0.1}"
 : "${OCR_ENGINE_PORT:=8100}"
-: "${OCR_WORKERS:=1}"
 : "${OCR_LANG:=ch}"
+
+# 进程数：nproc/8，限制在 1~4。每个进程一份模型（约 1.5~2GB），按内存余量可手工覆盖。
+if [ -z "${OCR_WORKERS:-}" ]; then
+  _cpus="$(_nproc)"
+  OCR_WORKERS=$(( _cpus / 8 ))
+  if [ "$OCR_WORKERS" -lt 1 ]; then OCR_WORKERS=1; fi
+  if [ "$OCR_WORKERS" -gt 4 ]; then OCR_WORKERS=4; fi
+fi
+
+# 推理线程：进程数 × 线程数 ≈ 核数，否则 4 个进程各自按 32 线程抢 CPU，只会互相拖慢。
+if [ -z "${OMP_NUM_THREADS:-}" ]; then
+  OMP_NUM_THREADS=$(( $(_nproc) / OCR_WORKERS ))
+  if [ "$OMP_NUM_THREADS" -lt 1 ]; then OMP_NUM_THREADS=1; fi
+fi
+
+: "${OCR_INFER_CONCURRENCY:=1}"
 : "${OCR_ENABLE_MKLDNN:=0}"
 : "${OCR_ENABLE_TABLE:=0}"
 : "${OCR_ENABLE_SEAL:=0}"
@@ -43,7 +67,7 @@ PID_FILE="$LOG_DIR/engine.pid"
 : "${OCR_DET_LIMIT:=960}"
 export OCR_LANG OCR_ENABLE_MKLDNN OCR_ENABLE_TABLE OCR_ENABLE_SEAL \
        OCR_SEAL_LIGHT OCR_NO_SEAL_WARMUP OCR_SEAL_STRATEGY \
-       OCR_SEAL_MODEL_DET OCR_DET_LIMIT
+       OCR_SEAL_MODEL_DET OCR_DET_LIMIT OCR_INFER_CONCURRENCY OMP_NUM_THREADS
 
 PY=""
 
@@ -99,7 +123,8 @@ banner() {
   echo "[ocr-engine] http://$OCR_ENGINE_HOST:$OCR_ENGINE_PORT" \
        "lang=$OCR_LANG mkldnn=$OCR_ENABLE_MKLDNN table=$OCR_ENABLE_TABLE" \
        "seal=$OCR_ENABLE_SEAL($OCR_SEAL_STRATEGY) light=$OCR_SEAL_LIGHT" \
-       "nowarmup=$OCR_NO_SEAL_WARMUP det_limit=$OCR_DET_LIMIT workers=$OCR_WORKERS"
+       "nowarmup=$OCR_NO_SEAL_WARMUP det_limit=$OCR_DET_LIMIT workers=$OCR_WORKERS" \
+       "omp=$OMP_NUM_THREADS infer=$OCR_INFER_CONCURRENCY"
 }
 
 start_fg() {

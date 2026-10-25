@@ -39,7 +39,7 @@ import math
 import os
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
 
@@ -75,6 +75,11 @@ SEAL_MAX_CANDIDATES = max(1, int(os.getenv("OCR_SEAL_MAX_CANDIDATES", "3")))
 # 无 oneDNN 的 Windows CPU 上检测耗时随像素线性增长：实测一张 2339x1653 的 200 DPI 证书页
 # 不限制需 ~165s，限制到 960 仅 ~90s，且小字并未丢失。密集小字文档可调大到 1280/1600。
 DET_LIMIT = int(os.getenv("OCR_DET_LIMIT", "960"))
+# 单进程内的推理并发。Paddle 的 predictor 不是线程安全的，同一进程里必须串行推理，
+# 否则轻则文字错乱、重则进程崩溃。想提高单机吞吐请加进程（OCR_WORKERS），不要调大这个数。
+INFER_CONCURRENCY = max(1, int(os.getenv("OCR_INFER_CONCURRENCY", "1") or "1"))
+# 拿不到推理槽位时最多等多久（秒）。超时直接 503，避免请求一直挂着把上游读超时。
+INFER_QUEUE_TIMEOUT = float(os.getenv("OCR_INFER_TIMEOUT", "120") or "120")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -117,6 +122,10 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="ocr-engine", version="1.0.0", lifespan=lifespan)
 
 _lock = threading.Lock()
+# 推理槽位：每个进程内同时只允许 INFER_CONCURRENCY 个请求进入推理区。
+# FastAPI 的同步端点跑在 40 线程的线程池里，没有这层闸门时最多 40 个线程会同时调用
+# 同一个 PaddleOCR 实例 —— 这才是并发下最危险的地方（不是慢，是结果错/进程崩）。
+_request_gate = threading.BoundedSemaphore(INFER_CONCURRENCY)
 _ocr_engines: Dict[str, Any] = {}
 _structure_pipes: Dict[str, Any] = {}
 _seal_model_pipes: Dict[str, Any] = {}
@@ -156,6 +165,24 @@ def predict_with_fallback(call):
             raise
         _disable_mkldnn(str(exc)[:300])
         return call()
+
+
+@contextmanager
+def inference_slot():
+    """领取本进程的推理槽位，整个请求期间独占（解码、推理、印章/表格都在里面）。
+
+    没抢到槽位就排队等 INFER_QUEUE_TIMEOUT 秒，仍然等不到则 503：
+    宁可让调用方立刻拿到明确错误，也不要把 HTTP 请求一直挂着。
+    """
+    acquired = _request_gate.acquire(timeout=INFER_QUEUE_TIMEOUT)
+    if not acquired:
+        raise HTTPException(status_code=503,
+                            detail=f"识别引擎繁忙：进程内推理并发已达 {INFER_CONCURRENCY}，"
+                                   f"排队 {INFER_QUEUE_TIMEOUT:.0f}s 仍无空位，请稍后重试")
+    try:
+        yield
+    finally:
+        _request_gate.release()
 
 
 
@@ -866,6 +893,12 @@ def detect_seals(image: np.ndarray, language: str) -> List[Dict[str, Any]]:
 
 @app.post("/v1/ocr")
 def recognize(request: OcrRequest) -> Dict[str, Any]:
+    # 整个请求独占一个推理槽位：解码、检测识别、印章/表格都算在使用期内
+    with inference_slot():
+        return _recognize_impl(request)
+
+
+def _recognize_impl(request: OcrRequest) -> Dict[str, Any]:
     started = time.time()
     image = decode_image(request.image)
     height, width = image.shape[:2]
@@ -911,14 +944,17 @@ def recognize(request: OcrRequest) -> Dict[str, Any]:
 
 @app.post("/v1/seal")
 def detect_seal(request: OcrRequest) -> Dict[str, Any]:
-    image = decode_image(request.image)
-    started = time.time()
-    try:
-        seals = detect_seals(image, request.language)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("印章检测失败: %s", exc)
-        return {"seals": [], "warning": str(exc)}
-    return {"seals": seals, "elapsedMs": int((time.time() - started) * 1000)}
+    with inference_slot():
+        image = decode_image(request.image)
+        started = time.time()
+        try:
+            seals = detect_seals(image, request.language)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("印章检测失败: %s", exc)
+            return {"seals": [], "warning": str(exc)}
+        return {"seals": seals, "elapsedMs": int((time.time() - started) * 1000)}
 
 
 @app.get("/health")
@@ -936,5 +972,7 @@ def health() -> Dict[str, Any]:
         "sealModelDet": SEAL_MODEL_DET if SEAL_STRATEGY in ("model", "both") else None,
         "mkldnn": mkldnn_enabled(),
         "mkldnnRequested": ENABLE_MKLDNN,
+        "inferConcurrency": INFER_CONCURRENCY,
+        "inferQueueTimeout": INFER_QUEUE_TIMEOUT,
         "loadedLanguages": list(_ocr_engines.keys()),
     }

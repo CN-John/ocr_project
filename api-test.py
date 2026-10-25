@@ -13,11 +13,19 @@
 
     # 同时测批量与异步任务接口
     .venv/Scripts/python.exe api-test.py --all
+
+    # 并发压测：8 并发跑 30 秒，输出 QPS 与 P50/P95/P99（用来找 max-inflight 拐点）
+    .venv/Scripts/python.exe api-test.py 你的图.jpg -c 8 -d 30
+
+    # 依次跑 1/2/4/8/16 并发，每个 20 秒，一次看完整曲线
+    .venv/Scripts/python.exe api-test.py 你的图.jpg --sweep 20
 """
 import argparse
 import os
 import sys
 import json
+import threading
+import time
 import urllib.request
 import urllib.error
 import mimetypes
@@ -26,7 +34,7 @@ import uuid
 DEFAULT_BASE = "http://localhost:8089"
 
 
-def _post_multipart(url, fields, files):
+def _post_multipart(url, fields, files, api_key=None):
     boundary = "----wbtest" + uuid.uuid4().hex
     body = bytearray()
     for name, value in fields.items():
@@ -45,6 +53,10 @@ def _post_multipart(url, fields, files):
     body += f"--{boundary}--\r\n".encode()
     req = urllib.request.Request(url, data=bytes(body), method="POST")
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    if api_key:
+        # 服务端令牌桶按 X-Api-Key 分桶，压测时每个线程用一个独立 key，
+        # 避免 20 QPS 的单桶限流掩盖真实并发能力（要测限流本身请加 --respect-rate-limit）
+        req.add_header("X-Api-Key", api_key)
     return _send(req)
 
 
@@ -72,16 +84,123 @@ def _print(title, status, raw):
         print(raw[:1500])
 
 
+def _percentile(values, p):
+    if not values:
+        return 0.0
+    if len(values) == 1:
+        return values[0]
+    index = int(round((p / 100.0) * (len(values) - 1)))
+    return values[max(0, min(len(values) - 1, index))]
+
+
+def _load_once(base, args, api_key):
+    """压测一轮：concurrency 个线程持续打 duration 秒。返回统计 dict。"""
+    url = f"{base}/api/v1/ocr/recognize"
+    params = json.dumps({"returnWords": False, "returnBoxes": False})
+    fields = {"docType": args.doc_type, "params": params}
+    files = {"file": args.file}
+
+    latencies = []
+    codes = {}
+    lock = threading.Lock()
+    deadline = time.time() + args.duration
+
+    def worker(index):
+        key = None if args.respect_rate_limit else f"loadtest-{index}"
+        local_latencies = []
+        local_codes = {}
+        while time.time() < deadline:
+            started = time.time()
+            status, _raw = _post_multipart(url, fields, files, api_key=key)
+            local_latencies.append(time.time() - started)
+            local_codes[status] = local_codes.get(status, 0) + 1
+        with lock:
+            latencies.extend(local_latencies)
+            for code, count in local_codes.items():
+                codes[code] = codes.get(code, 0) + count
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True)
+               for i in range(args.concurrency)]
+    started_at = time.time()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    wall = max(0.001, time.time() - started_at)
+
+    latencies.sort()
+    total = len(latencies)
+    ok = codes.get(200, 0)
+    return {
+        "concurrency": args.concurrency,
+        "duration": wall,
+        "total": total,
+        "ok": ok,
+        "qps": total / wall,
+        "min": latencies[0] if latencies else 0.0,
+        "p50": _percentile(latencies, 50),
+        "p95": _percentile(latencies, 95),
+        "p99": _percentile(latencies, 99),
+        "max": latencies[-1] if latencies else 0.0,
+        "codes": codes,
+        "success_rate": (ok / total * 100.0) if total else 0.0,
+    }
+
+
+def _print_load(result):
+    codes = " ".join(f"{code}={count}" for code, count in sorted(result["codes"].items()))
+    print(f"\n=== 压测结果 · 并发 {result['concurrency']} · 时长 {result['duration']:.1f}s ===")
+    print(f"请求 {result['total']} · 成功 {result['ok']} · 成功率 {result['success_rate']:.1f}%")
+    print(f"QPS {result['qps']:.2f}")
+    print(f"延迟(秒) min {result['min']:.2f} / P50 {result['p50']:.2f} / "
+          f"P95 {result['p95']:.2f} / P99 {result['p99']:.2f} / max {result['max']:.2f}")
+    print(f"状态码 {codes}")
+
+
+def _run_load(base, args):
+    print(f"压测目标 {base} · 文件 {os.path.basename(args.file)} · docType={args.doc_type}")
+    print("提示：QPS 不再上涨、P99 开始陡增的那个并发值就是拐点，"
+          "把 ocr.engine.max-in-flight 设成拐点附近（不要设到拐点之后）。")
+
+    if args.sweep:
+        levels = [level for level in (1, 2, 4, 8, 16, 32) if level <= max(1, args.sweep_max)]
+        print(f"\n扫描并发 {levels}，每档 {args.sweep:.0f}s")
+        results = []
+        for level in levels:
+            args.concurrency = level
+            args.duration = args.sweep
+            result = _load_once(base, args, None)
+            _print_load(result)
+            results.append(result)
+        print("\n=== 汇总 ===")
+        print(f"{'并发':>6} {'QPS':>8} {'P50':>8} {'P95':>8} {'P99':>8} {'成功率':>8}")
+        for result in results:
+            print(f"{result['concurrency']:>6} {result['qps']:>8.2f} {result['p50']:>8.2f} "
+                  f"{result['p95']:>8.2f} {result['p99']:>8.2f} {result['success_rate']:>7.1f}%")
+        return
+
+    _print_load(_load_once(base, args, None))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("file", nargs="?", default=None, help="要识别的图片/PDF（必填，样例已移除）")
     ap.add_argument("--base-url", default=DEFAULT_BASE)
     ap.add_argument("--doc-type", default="business_license")
     ap.add_argument("--all", action="store_true", help="额外测 /batch 与 /tasks")
+    ap.add_argument("-c", "--concurrency", type=int, default=0,
+                    help="压测并发数；给出该参数即只跑压测（不跑单次用例）")
+    ap.add_argument("-d", "--duration", type=float, default=30.0, help="压测每档持续秒数，默认 30")
+    ap.add_argument("--sweep", type=float, default=0,
+                    help="按 1/2/4/8/16/32 逐档扫描，参数值是每档秒数")
+    ap.add_argument("--sweep-max", type=int, default=32, help="扫描的最高并发，默认 32")
+    ap.add_argument("--respect-rate-limit", action="store_true",
+                    help="压测时不按线程分散 X-Api-Key（默认分散，避免 20 QPS 单桶限流干扰）")
     args = ap.parse_args()
 
     if not args.file or not os.path.exists(args.file):
         print("用法: python-engine\\.venv\\Scripts\\python.exe api-test.py 你的图片.jpg [--doc-type business_license] [--all]")
+        print("     并发压测: ... api-test.py 你的图片.jpg -c 8 -d 30   或   --sweep 20")
         print("样例图片已移除，请传入你自己的图片路径。")
         sys.exit(2)
 
@@ -89,6 +208,13 @@ def main():
 
     status, raw = _get(f"{base}/api/v1/ocr/health")
     _print("GET /health", status, raw)
+
+    if args.sweep or args.concurrency > 0:
+        if args.sweep:
+            args.concurrency = 32
+        _run_load(base, args)
+        print("\n完成。")
+        return
 
     status, raw = _get(f"{base}/api/v1/ocr/doc-types")
     _print("GET /doc-types", status, raw)

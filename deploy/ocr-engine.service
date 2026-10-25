@@ -14,8 +14,15 @@ Environment=OCR_LANG=ch
 Environment=OCR_ENABLE_MKLDNN=0
 Environment=OCR_ENABLE_TABLE=0
 Environment=OCR_ENABLE_SEAL=0
+Environment=OCR_SEAL_STRATEGY=color
+# ------------------------------------------------------------------ 并发
+# 进程数 × 每进程推理线程 ≈ CPU 核数：32 核用 4 × 8；8 核机器改成 1 × 8。
+# 每个进程各加载一份模型（约 1.5~2GB RSS），内存不够就减进程数而不是减线程数。
+Environment=OMP_NUM_THREADS=8
+# 每进程内同时推理的请求数。Paddle predictor 不是线程安全的，保持 1。
+Environment=OCR_INFER_CONCURRENCY=1
 # 只绑回环，不对外暴露识别接口
-ExecStart=/opt/ocr/python-engine/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8100
+ExecStart=/opt/ocr/python-engine/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8100 --workers 4
 Restart=on-failure
 RestartSec=5
 # 如需落文件日志，加：StandardOutput=append:/var/log/ocr/engine.log

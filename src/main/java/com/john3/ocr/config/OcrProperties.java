@@ -20,6 +20,7 @@ public class OcrProperties {
     private Security security = new Security();
     private RateLimit rateLimit = new RateLimit();
     private Task task = new Task();
+    private Parallel parallel = new Parallel();
 
     public Engine getEngine() {
         return engine;
@@ -69,9 +70,25 @@ public class OcrProperties {
         this.task = task;
     }
 
+    public Parallel getParallel() {
+        return parallel;
+    }
+
+    public void setParallel(Parallel parallel) {
+        this.parallel = parallel;
+    }
+
     public static class Engine {
         private String primary = "http";
         private List<String> fallback = new ArrayList<>();
+        /**
+         * 全局在途识别上限：同步 / 异步 / 批量 / PDF 逐页所有入口加起来，
+         * 同时打到边车的请求数不超过该值。取值应接近边车能真正并行推理的数量
+         * （进程数 × 每进程推理并发），超过它只会让每张图一起变慢。
+         */
+        private int maxInFlight = 6;
+        /** 拿不到槽位时最多等多久；超时直接 503，避免把 Tomcat 线程排到读超时。 */
+        private long acquireTimeoutMs = 5000;
         private Http http = new Http();
 
         public String getPrimary() {
@@ -88,6 +105,22 @@ public class OcrProperties {
 
         public void setFallback(List<String> fallback) {
             this.fallback = fallback;
+        }
+
+        public int getMaxInFlight() {
+            return maxInFlight;
+        }
+
+        public void setMaxInFlight(int maxInFlight) {
+            this.maxInFlight = maxInFlight;
+        }
+
+        public long getAcquireTimeoutMs() {
+            return acquireTimeoutMs;
+        }
+
+        public void setAcquireTimeoutMs(long acquireTimeoutMs) {
+            this.acquireTimeoutMs = acquireTimeoutMs;
         }
 
         public Http getHttp() {
@@ -278,8 +311,13 @@ public class OcrProperties {
     }
 
     public static class Task {
-        private int maxConcurrent = 2;
-        private int queueCapacity = 100;
+        /**
+         * 异步任务的执行线程数。注意这只是“提交方”的并发，真正的识别并发由
+         * {@link Engine#getMaxInFlight()} 统一收口；这里刻意设得比它小，
+         * 让同步请求优先，异步任务在队列里排队而不是抢空所有槽位。
+         */
+        private int maxConcurrent = 3;
+        private int queueCapacity = 200;
         private long ttlSeconds = 1800;
 
         public int getMaxConcurrent() {
@@ -304,6 +342,43 @@ public class OcrProperties {
 
         public void setTtlSeconds(long ttlSeconds) {
             this.ttlSeconds = ttlSeconds;
+        }
+    }
+
+    /**
+     * 并行度：只决定“谁来跑这些子任务”，真正能同时打到边车的数量仍由
+     * {@link Engine#getMaxInFlight()} 收口。池子开得比槽位大只是让排队发生在池里。
+     */
+    public static class Parallel {
+        /** PDF 逐页并行线程数；0 表示与 engine.max-inflight 同值。 */
+        private int pagePoolSize = 0;
+        /** /batch 多文件并行线程数。与 page 池分开，避免“批量任务等待页任务”互相卡住。 */
+        private int batchPoolSize = 3;
+        /** 两个池的排队上限，超了由提交线程自己跑（CallerRuns），不会无限堆积内存。 */
+        private int queueCapacity = 32;
+
+        public int getPagePoolSize() {
+            return pagePoolSize;
+        }
+
+        public void setPagePoolSize(int pagePoolSize) {
+            this.pagePoolSize = pagePoolSize;
+        }
+
+        public int getBatchPoolSize() {
+            return batchPoolSize;
+        }
+
+        public void setBatchPoolSize(int batchPoolSize) {
+            this.batchPoolSize = batchPoolSize;
+        }
+
+        public int getQueueCapacity() {
+            return queueCapacity;
+        }
+
+        public void setQueueCapacity(int queueCapacity) {
+            this.queueCapacity = queueCapacity;
         }
     }
 }

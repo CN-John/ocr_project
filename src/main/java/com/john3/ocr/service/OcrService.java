@@ -25,6 +25,7 @@ import com.john3.ocr.preprocess.FilePreprocessor;
 import com.john3.ocr.preprocess.PreprocessResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -34,6 +35,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 /**
  * 识别编排：校验 → 预处理 → 通用识别 → (auto 分类) → 类型解析 → 统一 Schema 组装。
@@ -50,16 +54,19 @@ public class OcrService {
     private final DocTypeClassifier classifier;
     private final OcrProperties properties;
     private final ObjectMapper objectMapper;
+    private final ExecutorService pageExecutor;
 
     public OcrService(FilePreprocessor preprocessor, EngineRouter engineRouter,
                       ParserRegistry parserRegistry, DocTypeClassifier classifier,
-                      OcrProperties properties, ObjectMapper objectMapper) {
+                      OcrProperties properties, ObjectMapper objectMapper,
+                      @Qualifier("pageExecutor") ExecutorService pageExecutor) {
         this.preprocessor = preprocessor;
         this.engineRouter = engineRouter;
         this.parserRegistry = parserRegistry;
         this.classifier = classifier;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.pageExecutor = pageExecutor;
     }
 
     /**
@@ -79,6 +86,8 @@ public class OcrService {
                                        String docTypeParam, RecognizeParams params, String requestId) {
         long start = System.currentTimeMillis();
         String effectiveRequestId = requestId == null ? RequestContext.currentRequestId() : requestId;
+        // 直接调用（如单测、内部复用）时可能不传 params，统一兜到默认值
+        RecognizeParams effectiveParams = params == null ? RecognizeParams.defaultParams() : params;
 
         validateFile(data, fileName, contentType);
 
@@ -91,7 +100,7 @@ public class OcrService {
         PreprocessResult preprocessed = preprocessor.toImages(data, fileName, contentType);
         Set<String> warnings = new LinkedHashSet<>(preprocessed.getWarnings());
 
-        EngineOptions engineOptions = buildOptions(docType, params);
+        EngineOptions engineOptions = buildOptions(docType, effectiveParams);
         RawOcrResult raw = recognizePages(preprocessed.getImages(), engineOptions, warnings);
         if (raw.getPages().isEmpty()) {
             throw new OcrException(ErrorCode.ENGINE_ERROR, "全部页面识别失败: " + String.join(" | ", warnings));
@@ -116,16 +125,16 @@ public class OcrService {
                     docType, classification.getConfidence(), classification.getScores());
         }
 
-        Map<String, Object> fields = parseFields(docType, raw, params, warnings);
-        fields = params.applyMapping(fields);
+        Map<String, Object> fields = parseFields(docType, raw, effectiveParams, warnings);
+        fields = effectiveParams.applyMapping(fields);
 
         List<PageResult> pages = new ArrayList<>(raw.getPages());
         pages.sort(Comparator.comparingInt(PageResult::getPageNo));
-        if (!params.isReturnWords()) {
+        if (!effectiveParams.isReturnWords()) {
             for (PageResult page : pages) {
                 page.setWords(new ArrayList<>());
             }
-        } else if (!params.isReturnBoxes()) {
+        } else if (!effectiveParams.isReturnBoxes()) {
             for (PageResult page : pages) {
                 for (OcrWord word : page.getWords()) {
                     word.setBox(null);
@@ -194,22 +203,47 @@ public class OcrService {
         return sb.toString();
     }
 
+    /**
+     * 逐页识别。单页时直接串行；多页（PDF）时并行提交，仍按页序汇总。
+     * <p>
+     * 并行度由池子大小限制，真正能同时打到边车的数量由 {@code InFlightGuard} 收口，
+     * 所以这里多提交一些任务不会把边车压垮，只会在池子里排队。
+     * <p>
+     * 容量不足（503）时整单失败而不是记一条 warning：那是全机过载，
+     * 把半截结果当成功返回会更难排查。
+     */
     private RawOcrResult recognizePages(List<OcrImage> images, EngineOptions options, Set<String> warnings) {
         RawOcrResult aggregated = new RawOcrResult();
         aggregated.setEngine(engineRouter.primaryName());
         int failed = 0;
+
+        List<Future<RawOcrResult>> futures = new ArrayList<>(images.size());
         for (OcrImage image : images) {
+            futures.add(pageExecutor.submit(() -> engineRouter.recognize(image, options)));
+        }
+
+        for (int i = 0; i < futures.size(); i++) {
+            OcrImage image = images.get(i);
             try {
-                RawOcrResult pageResult = engineRouter.recognize(image, options);
+                RawOcrResult pageResult = futures.get(i).get();
                 aggregated.setEngine(pageResult.getEngine());
                 warnings.addAll(pageResult.getWarnings());
                 for (PageResult page : pageResult.getPages()) {
                     page.setPageNo(image.getPageNo());
                     aggregated.getPages().add(page);
                 }
-            } catch (OcrException ex) {
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                futures.forEach(future -> future.cancel(true));
+                throw new OcrException(ErrorCode.INTERNAL_ERROR, "逐页识别被中断");
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                if (cause instanceof OcrException && ((OcrException) cause).getErrorCode() == ErrorCode.SERVICE_BUSY) {
+                    futures.forEach(future -> future.cancel(true));
+                    throw (OcrException) cause;
+                }
                 failed++;
-                warnings.add("第 " + image.getPageNo() + " 页识别失败: " + ex.getMessage());
+                warnings.add("第 " + image.getPageNo() + " 页识别失败: " + cause.getMessage());
             }
         }
         if (failed > 0 && !aggregated.getPages().isEmpty()) {

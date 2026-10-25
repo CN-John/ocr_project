@@ -268,6 +268,23 @@ if [ "$DO_SYSTEMD" = "1" ]; then
   TMP_UNIT="$(mktemp)"
   trap 'rm -f "$TMP_UNIT"' EXIT
 
+  # 进程数 / 每进程推理线程：systemd 不走 run.sh，得在这里算好写死。
+  # 进程数 × 线程数 ≈ 核数，否则多进程各自按满核开线程只会互相抢。
+  UNIT_CPUS="$(nproc 2>/dev/null || echo 4)"
+  UNIT_WORKERS="${OCR_WORKERS:-}"
+  if [ -z "$UNIT_WORKERS" ]; then
+    UNIT_WORKERS=$(( UNIT_CPUS / 8 ))
+    if [ "$UNIT_WORKERS" -lt 1 ]; then UNIT_WORKERS=1; fi
+    if [ "$UNIT_WORKERS" -gt 4 ]; then UNIT_WORKERS=4; fi
+  fi
+  UNIT_OMP="${OMP_NUM_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
+  if [ "$UNIT_OMP" -lt 1 ]; then UNIT_OMP=1; fi
+  UNIT_WORKER_FLAG=""
+  if [ "$UNIT_WORKERS" -gt 1 ]; then
+    UNIT_WORKER_FLAG="--workers $UNIT_WORKERS"
+  fi
+  UNIT_INFER="${OCR_INFER_CONCURRENCY:-1}"
+
   cat >"$TMP_UNIT" <<EOF
 [Unit]
 Description=PaddleOCR 边车（OCR 识别引擎）
@@ -288,7 +305,11 @@ Environment=OCR_SEAL_STRATEGY=${OCR_SEAL_STRATEGY:-color}
 Environment=OCR_SEAL_LIGHT=${OCR_SEAL_LIGHT:-0}
 Environment=OCR_NO_SEAL_WARMUP=${OCR_NO_SEAL_WARMUP:-0}
 Environment=OCR_DET_LIMIT=${OCR_DET_LIMIT:-960}
-ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port $SERVICE_PORT
+# 并发：$UNIT_WORKERS 个进程 × 每进程 $UNIT_OMP 个推理线程（≈ $UNIT_CPUS 核），
+# 每进程内同时只跑 $UNIT_INFER 个推理（Paddle predictor 非线程安全）
+Environment=OMP_NUM_THREADS=$UNIT_OMP
+Environment=OCR_INFER_CONCURRENCY=$UNIT_INFER
+ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port $SERVICE_PORT $UNIT_WORKER_FLAG
 Restart=on-failure
 RestartSec=5
 # 模型加载 + 下载可能较慢，放宽启动超时

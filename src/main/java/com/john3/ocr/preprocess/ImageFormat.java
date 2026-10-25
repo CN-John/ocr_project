@@ -22,13 +22,13 @@ public enum ImageFormat {
     private final String label;
     private final String mimeType;
     private final boolean jdkDecodable;
-    private final boolean engineDecodable;
+    private final boolean passThrough;
 
-    ImageFormat(String label, String mimeType, boolean jdkDecodable, boolean engineDecodable) {
+    ImageFormat(String label, String mimeType, boolean jdkDecodable, boolean passThrough) {
         this.label = label;
         this.mimeType = mimeType;
         this.jdkDecodable = jdkDecodable;
-        this.engineDecodable = engineDecodable;
+        this.passThrough = passThrough;
     }
 
     /** 展示名，用于日志与错误信息。 */
@@ -45,9 +45,13 @@ public enum ImageFormat {
         return jdkDecodable;
     }
 
-    /** 边车（Pillow）能否解码，决定能不能原样透传。 */
-    public boolean isEngineDecodable() {
-        return engineDecodable;
+    /**
+     * 是否需要原样透传给边车：JDK 解不了、而边车（Pillow）能解。
+     * 注意名字是「透传」不是「边车能不能解」——JPEG 边车当然能解，但它走的是
+     * JDK 解码 + 纠偏/缩放，不该透传。
+     */
+    public boolean isPassThrough() {
+        return passThrough;
     }
 
     public static ImageFormat detect(byte[] data) {

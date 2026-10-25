@@ -91,7 +91,7 @@ public class FilePreprocessor {
      */
     private OcrImage passThrough(byte[] data, String fileName, List<String> warnings) {
         ImageFormat format = ImageFormat.detect(data);
-        if (format.isEngineDecodable()) {
+        if (format.isPassThrough()) {
             log.warn("Java 无法解码 {}，已原样透传给识别引擎（跳过纠偏/缩放）file={} size={}B",
                     format.getLabel(), fileName, data.length);
             warnings.add("图像实际格式为 " + format.getLabel() + "，已跳过纠偏与缩放，原样交给识别引擎");

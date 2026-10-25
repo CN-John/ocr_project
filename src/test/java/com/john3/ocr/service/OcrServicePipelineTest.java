@@ -7,6 +7,7 @@ import com.john3.ocr.dto.RecognizeResponse;
 import com.john3.ocr.dto.SummaryResponse;
 import com.john3.ocr.engine.EngineOptions;
 import com.john3.ocr.engine.EngineRouter;
+import com.john3.ocr.engine.InFlightGuard;
 import com.john3.ocr.engine.OcrEngine;
 import com.john3.ocr.model.BoundingBox;
 import com.john3.ocr.model.OcrImage;
@@ -26,6 +27,8 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -61,30 +64,36 @@ class OcrServicePipelineTest {
             }
         };
 
-        EngineRouter router = new EngineRouter(List.of(stub), properties);
+        EngineRouter router = new EngineRouter(List.of(stub), properties, new InFlightGuard(properties));
         List<DocParser> parsers = List.of(new BusinessLicenseParser());
+        ExecutorService pageExecutor = Executors.newSingleThreadExecutor();
         OcrService service = new OcrService(new FilePreprocessor(properties), router,
-                new ParserRegistry(parsers), new DocTypeClassifier(), properties, new ObjectMapper());
+                new ParserRegistry(parsers), new DocTypeClassifier(), properties, new ObjectMapper(),
+                pageExecutor);
 
-        RecognizeResponse response = service.recognize(pngBytes(), "license.png", "image/png",
-                "business_license", null, "req-test");
+        try {
+            RecognizeResponse response = service.recognize(pngBytes(), "license.png", "image/png",
+                    "business_license", null, "req-test");
 
-        assertEquals("200", response.getCode());
-        assertEquals("business_license", response.getDocType());
-        assertEquals(1, response.getPageCount());
-        assertEquals("req-test", response.getRequestId());
-        assertEquals("示例科技有限公司", response.getFields().get("companyName"));
-        assertEquals("91330106MA2ABCDE0D", response.getFields().get("creditCode"));
-        assertNotNull(response.getPages().get(0).getWords());
-        assertTrue(response.getElapsedSeconds() >= 0);
+            assertEquals("200", response.getCode());
+            assertEquals("business_license", response.getDocType());
+            assertEquals(1, response.getPageCount());
+            assertEquals("req-test", response.getRequestId());
+            assertEquals("示例科技有限公司", response.getFields().get("companyName"));
+            assertEquals("91330106MA2ABCDE0D", response.getFields().get("creditCode"));
+            assertNotNull(response.getPages().get(0).getWords());
+            assertTrue(response.getElapsedSeconds() >= 0);
 
-        SummaryResponse summary = service.recognizeSummary(pngBytes(), "license.png", "image/png",
-                "business_license", null, "req-summary");
-        assertEquals("business_license", summary.getDocType());
-        assertEquals("示例科技有限公司", summary.getFields().get("companyName"));
-        assertEquals("req-summary", summary.getRequestId());
-        assertTrue(summary.getText().contains("营业执照"));
-        assertTrue(summary.getElapsedSeconds() >= 0);
+            SummaryResponse summary = service.recognizeSummary(pngBytes(), "license.png", "image/png",
+                    "business_license", null, "req-summary");
+            assertEquals("business_license", summary.getDocType());
+            assertEquals("示例科技有限公司", summary.getFields().get("companyName"));
+            assertEquals("req-summary", summary.getRequestId());
+            assertTrue(summary.getText().contains("营业执照"));
+            assertTrue(summary.getElapsedSeconds() >= 0);
+        } finally {
+            pageExecutor.shutdownNow();
+        }
     }
 
     private List<OcrWord> words() {

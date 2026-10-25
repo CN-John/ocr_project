@@ -29,12 +29,14 @@ public class EngineRouter {
     private final Map<String, OcrEngine> engines = new LinkedHashMap<>();
     private final List<String> candidates = new ArrayList<>();
     private final String primaryName;
+    private final InFlightGuard guard;
 
-    public EngineRouter(List<OcrEngine> engineBeans, OcrProperties properties) {
+    public EngineRouter(List<OcrEngine> engineBeans, OcrProperties properties, InFlightGuard guard) {
         for (OcrEngine engine : engineBeans) {
             engines.put(engine.name(), engine);
         }
         this.primaryName = properties.getEngine().getPrimary();
+        this.guard = guard;
 
         Set<String> ordered = new LinkedHashSet<>();
         ordered.add(primaryName);
@@ -55,12 +57,20 @@ public class EngineRouter {
         for (int i = 0; i < candidates.size(); i++) {
             String name = candidates.get(i);
             try {
-                RawOcrResult result = engines.get(name).recognize(image, options);
+                // 所有入口的并发都在这里收口，见 InFlightGuard
+                RawOcrResult result = guard.call(() -> engines.get(name).recognize(image, options));
                 if (i > 0) {
                     warnings.add("主引擎 " + primaryName + " 不可用，本次已降级到 " + name);
                 }
                 result.getWarnings().addAll(0, warnings);
                 return result;
+            } catch (OcrException ex) {
+                // 容量不足是整机级别的问题，换引擎也没用，直接上抛成 503
+                if (ex.getErrorCode() == ErrorCode.SERVICE_BUSY) {
+                    throw ex;
+                }
+                log.warn("引擎 {} 识别失败: {}", name, ex.getMessage());
+                warnings.add("引擎 " + name + " 调用失败: " + ex.getMessage());
             } catch (Exception ex) {
                 log.warn("引擎 {} 识别失败: {}", name, ex.getMessage());
                 warnings.add("引擎 " + name + " 调用失败: " + ex.getMessage());
@@ -73,7 +83,12 @@ public class EngineRouter {
     public List<SealResult> detectSeals(OcrImage image, EngineOptions options) {
         for (String name : candidates) {
             try {
-                return engines.get(name).detectSeals(image, options);
+                return guard.call(() -> engines.get(name).detectSeals(image, options));
+            } catch (OcrException ex) {
+                if (ex.getErrorCode() == ErrorCode.SERVICE_BUSY) {
+                    throw ex;
+                }
+                log.warn("引擎 {} 印章检测失败: {}", name, ex.getMessage());
             } catch (Exception ex) {
                 log.warn("引擎 {} 印章检测失败: {}", name, ex.getMessage());
             }
