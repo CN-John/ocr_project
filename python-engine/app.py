@@ -75,6 +75,20 @@ SEAL_MAX_CANDIDATES = max(1, int(os.getenv("OCR_SEAL_MAX_CANDIDATES", "3")))
 # 无 oneDNN 的 Windows CPU 上检测耗时随像素线性增长：实测一张 2339x1653 的 200 DPI 证书页
 # 不限制需 ~165s，限制到 960 仅 ~90s，且小字并未丢失。密集小字文档可调大到 1280/1600。
 DET_LIMIT = int(os.getenv("OCR_DET_LIMIT", "960"))
+# 单次送进 rec 模型的行数。默认 1，不要随意调大：
+# PaddleOCR 内置默认走多行批处理，批内按最长行 padding，短行全是无效算力。
+# 实测 45 行的营业执照（Xeon Gold 5115，无 oneDNN）：批 8 要 26.1s，批 1 只要 13.7s —— 批处理在这里是负优化。
+REC_BATCH = max(1, int(os.getenv("OCR_REC_BATCH", "1") or "1"))
+# 识别（rec）模型名。空 = 按 lang / ocr_version 自动选（当前为 PP-OCRv6_medium_rec）。
+# 同一张图实测：medium 13.7s / small 9.1s / tiny 6.5s，但 small、tiny 的中文小字精度会下降，
+# 换之前必须用真实样本把识别文本逐行比对过（尤其统一社会信用代码、金额这类数字字段）。
+# 注意：一旦指定模型名，lang 与 ocr_version 会被 PaddleOCR 忽略。
+REC_MODEL = os.getenv("OCR_REC_MODEL", "").strip()
+# 单请求的算子线程数，这是**唯一真正生效**的推理并行开关。
+# paddlex 的 paddle_static runner 会调用 set_cpu_math_library_num_threads(cpu_threads) 覆盖它，
+# 默认值就是 10；OMP_NUM_THREADS 对推理无效（实测设 1 和设 8 都是 13.7s，因为都被这里盖掉了）。
+# 多进程部署时 进程数 × 本值 不要超过物理核数，否则各进程互相抢核，总吞吐反而下降。
+CPU_THREADS = max(1, int(os.getenv("OCR_CPU_THREADS", "10") or "10"))
 # 单进程内的推理并发。Paddle 的 predictor 不是线程安全的，同一进程里必须串行推理，
 # 否则轻则文字错乱、重则进程崩溃。想提高单机吞吐请加进程（OCR_WORKERS），不要调大这个数。
 INFER_CONCURRENCY = max(1, int(os.getenv("OCR_INFER_CONCURRENCY", "1") or "1"))
@@ -214,14 +228,23 @@ def get_ocr(language: str):
             if language not in _ocr_engines:
                 from paddleocr import PaddleOCR
 
-                logger.info("初始化 PaddleOCR 模型 lang=%s mkldnn=%s det_limit=%s", language, mkldnn_enabled(), DET_LIMIT)
+                logger.info("初始化 PaddleOCR 模型 lang=%s mkldnn=%s det_limit=%s rec_batch=%s rec=%s thr=%s",
+                            language, mkldnn_enabled(), DET_LIMIT, REC_BATCH, REC_MODEL or "auto", CPU_THREADS)
                 kwargs: Dict[str, Any] = dict(
                     lang=language,
                     use_doc_orientation_classify=False,
                     use_doc_unwarping=False,
                     use_textline_orientation=False,
                     enable_mkldnn=mkldnn_enabled(),
+                    # rec 批内 padding 在无 oneDNN 的 CPU 上是负优化，默认 1（见 REC_BATCH 注释）
+                    text_recognition_batch_size=REC_BATCH,
+                    cpu_threads=CPU_THREADS,
                 )
+                if REC_MODEL:
+                    # 指定模型名后 PaddleOCR 会忽略 lang/ocr_version，这里显式提示，避免换语言时静默失效
+                    logger.warning("已指定 rec 模型 %s，lang=%s 将被忽略；如需多语言请清空 OCR_REC_MODEL",
+                                   REC_MODEL, language)
+                    kwargs["text_recognition_model_name"] = REC_MODEL
                 if DET_LIMIT > 0:
                     kwargs.update(text_det_limit_side_len=DET_LIMIT, text_det_limit_type="max")
                 _ocr_engines[language] = PaddleOCR(**kwargs)
@@ -978,5 +1001,9 @@ def health() -> Dict[str, Any]:
         "mkldnnRequested": ENABLE_MKLDNN,
         "inferConcurrency": INFER_CONCURRENCY,
         "inferQueueTimeout": INFER_QUEUE_TIMEOUT,
+        # 决定单张耗时的三个旋钮，排障时先看这里有没有被环境变量改成意外值
+        "recBatch": REC_BATCH,
+        "recModel": REC_MODEL or "auto",
+        "cpuThreads": CPU_THREADS,
         "loadedLanguages": list(_ocr_engines.keys()),
     }

@@ -261,6 +261,11 @@ if [ "$DO_SYSTEMD" = "1" ]; then
   fi
   UNIT_OMP="${OMP_NUM_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
   if [ "$UNIT_OMP" -lt 1 ]; then UNIT_OMP=1; fi
+  # 推理线程数（真正生效的那个）：与 run.sh 同一套算法，nproc/实例数，限 4~10
+  UNIT_THR="${OCR_CPU_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
+  if [ "$UNIT_THR" -lt 4 ]; then UNIT_THR=4; fi
+  if [ "$UNIT_THR" -gt 10 ]; then UNIT_THR=10; fi
+  UNIT_REC_BATCH="${OCR_REC_BATCH:-1}"
   UNIT_INFER="${OCR_INFER_CONCURRENCY:-1}"
 
   cat >"$TMP_UNIT" <<EOF
@@ -283,8 +288,12 @@ Environment=OCR_SEAL_STRATEGY=${OCR_SEAL_STRATEGY:-color}
 Environment=OCR_SEAL_LIGHT=${OCR_SEAL_LIGHT:-0}
 Environment=OCR_NO_SEAL_WARMUP=${OCR_NO_SEAL_WARMUP:-0}
 Environment=OCR_DET_LIMIT=${OCR_DET_LIMIT:-960}
-# 并发：每个实例 $UNIT_OMP 个推理线程，计划启用 $UNIT_WORKERS 个实例（≈ $UNIT_CPUS 核），
+# 并发：每个实例 $UNIT_WORKERS 个进程共用 $UNIT_CPUS 核。
+# OCR_CPU_THREADS 是真正控制推理并行的开关（每实例 $UNIT_THR 线程）；
+# OMP_NUM_THREADS 只影响 OpenCV/Pillow 解码，对推理无效，保留只为万一。
 # 每实例内同时只跑 $UNIT_INFER 个推理（Paddle predictor 非线程安全）
+Environment=OCR_CPU_THREADS=$UNIT_THR
+Environment=OCR_REC_BATCH=$UNIT_REC_BATCH
 Environment=OMP_NUM_THREADS=$UNIT_OMP
 Environment=OCR_INFER_CONCURRENCY=$UNIT_INFER
 Environment=OCR_INFER_TIMEOUT=${OCR_INFER_TIMEOUT:-60}

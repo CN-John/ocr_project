@@ -26,8 +26,15 @@
 #   OCR_WORKERS=<自动>         进程数，不设置时按 CPU 核数自动取 nproc/8（限 1~4）。
 #                              每个进程各加载一份模型，内存按倍数增长（约 1.5~2GB/进程）。
 #                              单进程内的 Paddle predictor 不是线程安全的，扩吞吐只能靠进程。
-#   OMP_NUM_THREADS=<自动>     每个进程的推理线程数，默认 nproc / OCR_WORKERS，
-#                              保证 进程数 × 线程数 ≈ 核数，避免多进程各自开满核造成超订。
+#   OCR_CPU_THREADS=<自动>     每个进程**真正的推理线程数**（唯一有效的并行开关），
+#                              默认 min(10, max(4, nproc / OCR_WORKERS))。
+#                              实测单请求超过 10 线程不再加速，少于 4 线程明显变慢。
+#   OMP_NUM_THREADS=<自动>     只影响 OpenCV/Pillow 等非 Paddle 算子。**对推理无效**：
+#                              paddlex 会用 set_cpu_math_library_num_threads 覆盖它，
+#                              所以以前只调 OMP 是白调（OMP=1 与 OMP=8 同样 13.7s）。
+#   OCR_REC_BATCH=1            单次送进 rec 模型的行数。默认 1：批处理会按最长行 padding，
+#                              45 行的图上批 8 要 26.1s、批 1 只要 13.7s。
+#   OCR_REC_MODEL=<空>         rec 模型名，空=自动（medium）。small/tiny 更快但中文小字精度下降。
 #   OCR_INFER_CONCURRENCY=1    单进程内同时推理的请求数；只有确认模型线程安全时才调大
 #   OCR_INFER_TIMEOUT=60       进程内排队等推理槽位的最长秒数，超时返回 503（快速失败）
 #   OCR_STARTUP_TIMEOUT=300    单个进程加载完模型的最长秒数（首次下载模型时调大）
@@ -62,10 +69,19 @@ case "$OCR_WORKERS" in
 esac
 if [ "$OCR_WORKERS" -lt 1 ]; then OCR_WORKERS=1; fi
 
-# 推理线程：进程数 × 线程数 ≈ 核数，否则 4 个进程各自按满核开线程只会互相抢。
+# OMP 线程数只影响非 Paddle 的算子（OpenCV / Pillow 解码等）；推理本身的线程数由
+# OCR_CPU_THREADS 决定，paddlex 会用 set_cpu_math_library_num_threads 覆盖 OMP 的设置。
+# 曾经只设 OMP 不设 OCR_CPU_THREADS，结果 OMP=1 和 OMP=8 测出来一模一样，白折腾。
 if [ -z "${OMP_NUM_THREADS:-}" ]; then
   OMP_NUM_THREADS=$(( $(_nproc) / OCR_WORKERS ))
   if [ "$OMP_NUM_THREADS" -lt 1 ]; then OMP_NUM_THREADS=1; fi
+fi
+# 真正的推理线程数：保证 进程数 × 线程数 ≈ 核数。上限 10 是因为实测单请求超过 10 个线程
+# 不再加速（thr10 与 thr20 都是 13.65s），下限 4 是因为再少会明显变慢（thr4 需 16.67s）。
+if [ -z "${OCR_CPU_THREADS:-}" ]; then
+  OCR_CPU_THREADS=$(( $(_nproc) / OCR_WORKERS ))
+  if [ "$OCR_CPU_THREADS" -lt 4 ]; then OCR_CPU_THREADS=4; fi
+  if [ "$OCR_CPU_THREADS" -gt 10 ]; then OCR_CPU_THREADS=10; fi
 fi
 
 : "${OCR_INFER_CONCURRENCY:=1}"
@@ -79,9 +95,12 @@ fi
 : "${OCR_SEAL_STRATEGY:=color}"
 : "${OCR_SEAL_MODEL_DET:=PP-OCRv4_server_seal_det}"
 : "${OCR_DET_LIMIT:=960}"
+: "${OCR_REC_BATCH:=1}"
+: "${OCR_REC_MODEL:=}"
 export OCR_LANG OCR_ENABLE_MKLDNN OCR_ENABLE_TABLE OCR_ENABLE_SEAL \
        OCR_SEAL_LIGHT OCR_NO_SEAL_WARMUP OCR_SEAL_STRATEGY \
        OCR_SEAL_MODEL_DET OCR_DET_LIMIT OCR_INFER_CONCURRENCY OCR_INFER_TIMEOUT \
+       OCR_REC_BATCH OCR_REC_MODEL OCR_CPU_THREADS \
        OMP_NUM_THREADS
 
 PY=""
@@ -171,6 +190,7 @@ banner() {
        "lang=$OCR_LANG mkldnn=$OCR_ENABLE_MKLDNN table=$OCR_ENABLE_TABLE" \
        "seal=$OCR_ENABLE_SEAL($OCR_SEAL_STRATEGY) light=$OCR_SEAL_LIGHT" \
        "nowarmup=$OCR_NO_SEAL_WARMUP det_limit=$OCR_DET_LIMIT workers=$OCR_WORKERS" \
+       "thr=$OCR_CPU_THREADS rec_batch=$OCR_REC_BATCH rec=${OCR_REC_MODEL:-auto}" \
        "omp=$OMP_NUM_THREADS infer=$OCR_INFER_CONCURRENCY wait=${OCR_INFER_TIMEOUT}s"
 }
 
