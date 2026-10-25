@@ -12,7 +12,12 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 接入层限流：按 API Key（无鉴权时按客户端 IP）做令牌桶。
+ * 接入层限流：按已解析的 API Key（无鉴权时按客户端 IP）做令牌桶。
+ *
+ * <p>与旧实现的关键区别：限流<b>限额是逐键的</b>——每个 API Key 使用自己的
+ * {@code permitsPerSecond}/{@code burst}（缺省则沿用全局默认），并叠加可选的<b>每日配额</b>
+ * （{@link ApiKey#getDailyQuota()}）。这让「apikey」成为真正的调用限制维度：
+ * 不同调用方互不影响，单个 key 用尽自己的额度即被限流，不会拖垮其他 key。</p>
  */
 @Component
 public class RateLimitInterceptor implements HandlerInterceptor {
@@ -30,17 +35,35 @@ public class RateLimitInterceptor implements HandlerInterceptor {
         if (!config.isEnabled()) {
             return true;
         }
-        String key = request.getHeader("X-Api-Key");
-        if (key == null || key.isBlank()) {
-            key = clientIp(request);
+
+        Object attr = request.getAttribute(ApiKeyFilter.ATTR_API_KEY);
+        ApiKey apiKey = (attr instanceof ApiKey) ? (ApiKey) attr : null;
+
+        String identity;
+        double qps;
+        int burst;
+        if (apiKey != null) {
+            identity = "key:" + apiKey.getId();
+            qps = apiKey.effectiveQps(config.getPermitsPerSecond());
+            burst = apiKey.effectiveBurst(config.getBurst());
+        } else {
+            identity = "ip:" + clientIp(request);
+            qps = config.getPermitsPerSecond();
+            burst = config.getBurst();
         }
-        TokenBucket bucket = buckets.computeIfAbsent(key,
-                k -> new TokenBucket(config.getPermitsPerSecond(), config.getBurst()));
+
+        TokenBucket bucket = buckets.computeIfAbsent(identity,
+                k -> new TokenBucket(qps, burst));
         if (!bucket.tryAcquire()) {
             throw new OcrException(ErrorCode.RATE_LIMITED,
-                    "请求过于频繁，当前限额 " + config.getPermitsPerSecond() + " QPS / 突发 "
-                            + config.getBurst());
+                    "请求过于频繁，当前限额 " + qps + " QPS / 突发 " + burst);
         }
+
+        if (apiKey != null && !apiKey.tryConsumeQuota()) {
+            throw new OcrException(ErrorCode.RATE_LIMITED,
+                    "今日调用额度已用尽（" + apiKey.getDailyQuota() + " 次/日），请明日再试或联系管理员调整配额");
+        }
+
         if (buckets.size() > 10000) {
             buckets.clear();
         }

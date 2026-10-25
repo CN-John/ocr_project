@@ -289,8 +289,13 @@ curl http://localhost:8089/api/v1/ocr/doc-types
 
 ### 5.4 接口参数说明
 
-所有写接口（`/recognize`、`/batch`、`/tasks`）均为 `multipart/form-data`。开启鉴权后，除
-`/health`、`/doc-types` 外均需请求头 `X-Api-Key`（值见 `application.yml` 的 `ocr.security.api-keys`）。
+所有写接口（`/recognize`、`/batch`、`/tasks`、`/summary`）均为 `multipart/form-data`。开启鉴权后，除
+`/health`、`/doc-types` 外均需请求头 `X-Api-Key`。密钥在 `application.yml` 的 `ocr.security.api-keys`
+（明文列表，快速起服务）或 `ocr.security.key-specs`（带元数据，可**逐键设置限流 QPS/突发、每日配额、过期时间**）
+中配置；也可经管理接口在运行时创建（见 §5.6）。
+
+**API Key 是真正的「调用限制」维度**：每个 key 使用自己的限流与每日配额，彼此互不影响；单 key 用尽自己的额度即被限流，
+不会拖垮其他 key。未开启鉴权时，限流回退到按客户端 IP 的全局令牌桶。
 
 **POST `/recognize` — 通用识别（单文件）**
 
@@ -383,6 +388,61 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
   `params.returnWords` 在此接口下被忽略，因为拼 `text` 必须用到 words。
 - 需要排查识别效果（框位置、置信度）时，仍请用 `/recognize`。
 
+## 5.6 API Key 管理与逐键限流
+
+密钥是**运行时可管理**的，而不是只能在配置文件里写死。所有管理接口在 `/api/v1/admin/**` 下，
+受 `AdminKeyFilter` 保护：配置了 `ocr.security.admin-key`（环境变量 `OCR_ADMIN_KEY`）后，
+调用管理接口必须带请求头 `X-Admin-Key`；未配置时开发模式放行（生产务必配置）。
+
+### 5.6.1 创建密钥（明文只在此刻返回一次）
+
+```bash
+curl -X POST http://localhost:8089/api/v1/admin/keys \
+  -H "X-Admin-Key: <管理员密钥>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"内部服务A","permitsPerSecond":10,"burst":20,"dailyQuota":10000,"expiresAt":"2026-12-31T23:59:59"}'
+```
+
+返回（`key` 字段是**唯一一次**出现明文，请妥善保存）：
+
+```json
+{
+  "id": "key_1a2b3c4d",
+  "name": "内部服务A",
+  "enabled": true,
+  "permitsPerSecond": 10,
+  "burst": 20,
+  "dailyQuota": 10000,
+  "createdAt": "2026-10-25T17:00:00",
+  "expiresAt": "2026-12-31T23:59:59",
+  "lastUsedAt": null,
+  "usageToday": 0,
+  "key": "ocr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+```
+
+`permitsPerSecond` / `burst` / `dailyQuota` / `expiresAt` 均可省略：省略即「沿用全局默认」或「不限制」。
+
+### 5.6.2 列出 / 吊销
+
+```bash
+curl http://localhost:8089/api/v1/admin/keys -H "X-Admin-Key: <管理员密钥>"
+curl -X DELETE http://localhost:8089/api/v1/admin/keys/key_1a2b3c4d -H "X-Admin-Key: <管理员密钥>"
+```
+
+列表与详情**不含明文与哈希**，只含限额、用量（`usageToday` 按自然日重置）与状态，便于监控各调用方消耗。
+
+### 5.6.3 限额如何生效
+
+- **限流（QPS/突发）**：每个 key 单独一个令牌桶，参数为该 key 的 `permitsPerSecond`/`burst`（缺省用全局默认 20/40）。
+  超出发回 `429`。
+- **每日配额（dailyQuota）**：每个 key 每天最多 `dailyQuota` 次调用，自然日 0 点重置；用尽发回 `429`
+  （提示「今日调用额度已用尽」）。这是比 QPS 更硬的「限制调用」手段，适合按调用方计费/封顶。
+- **过期（expiresAt）**：过期 key 在鉴权阶段即被拒绝（`401`），无需手动吊销。
+- 鉴权未开启时，限流按客户端 IP 走全局令牌桶（保留旧行为）。
+
+> 与限流器一样，密钥存储与配额计数都是**单实例内存态**；多副本部署需外置 Redis/DB 或在网关侧统一鉴权限流。
+
 ## 6. 配置
 
 `src/main/resources/application.yml`：
@@ -397,8 +457,10 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
 | `ocr.preprocess.max-edge` | 2600 | 长边缩放上限 |
 | `ocr.preprocess.deskew` | true | 投影方差法纠偏（±3°） |
 | `ocr.limits.max-file-bytes` | 30MB | 业务侧文件上限 |
-| `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权 |
-| `ocr.rate-limit.*` | 20 QPS / 40 突发 | 按 API Key 或 IP 的令牌桶 |
+| `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权；`api-keys` 为明文密钥列表（快速起服务，自动启用、用全局默认限流） |
+| `ocr.security.key-specs` | [] | 带元数据的密钥：`key` / `name` / `enabled` / `permitsPerSecond` / `burst` / `dailyQuota` / `expiresAt`，可**逐键限制调用** |
+| `ocr.security.admin-key` | "" | 管理接口（`/api/v1/admin/**`）凭证，配置后需 `X-Admin-Key`；留空开发模式放行 |
+| `ocr.rate-limit.*` | 20 QPS / 40 突发 | 全局默认令牌桶；开启鉴权后每个 API Key 用自己的 `permitsPerSecond`/`burst`（缺省才落回全局），并按 `dailyQuota` 叠加每日配额 |
 | `ocr.engine.max-in-flight` | 4 | **全局识别并发上限**（同步/异步/批量/逐页共用），应等于「边车进程数 × 每进程推理并发」 |
 | `ocr.engine.acquire-timeout-ms` | 5000 | 拿不到槽位的等待上限，超时 503 |
 | `ocr.engine.http.read-timeout-ms` | 180000 | 单页/单图读超时，别设成几分钟（会占死 Tomcat 线程） |

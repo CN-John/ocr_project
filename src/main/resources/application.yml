@@ -70,7 +70,22 @@ ocr:
     allowed-extensions: jpg,jpeg,png,bmp,tif,tiff,webp,pdf
   security:
     enabled: ${OCR_SECURITY_ENABLED:false}
+    # 简单写法：直接列密钥明文（向后兼容，便于快速起服务）。
+    # 这些 key 自动启用、使用全局默认限流、无每日配额。
+    # 生产建议改用下面的 key-specs 逐键配置限额/配额/过期。
     api-keys: []
+    # 带元数据的密钥（推荐，可逐键限制调用）：
+    # key-specs:
+    #   - key: ocr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    #     name: 内部服务A
+    #     enabled: true
+    #     permits-per-second: 10      # 单 key 限流 QPS；不写沿用全局默认
+    #     burst: 20                   # 单 key 突发容量；不写沿用全局默认
+    #     daily-quota: 10000          # 每日调用配额（自然日重置）；不写表示不限制
+    #     expires-at: 2026-12-31T23:59:59   # 过期时间（ISO 日期或日期时间）；不写永不过期
+    key-specs: []
+    # 管理接口凭证：配置后 /api/v1/admin/** 需要请求头 X-Admin-Key；留空则开发模式放行（生产务必配置）
+    admin-key: ${OCR_ADMIN_KEY:}
   rate-limit:
     enabled: true
     permits-per-second: 20

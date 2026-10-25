@@ -12,6 +12,12 @@ JAR="$ROOT/target/ocr-project-0.0.1-SNAPSHOT.jar"
 LOG_DIR="$ROOT/logs"
 mkdir -p "$LOG_DIR"
 
+# 可选：指定 Spring profile（如 PROFILE=prod）。默认不指定，避免误用本地 application-local.yml。
+PROFILE="${PROFILE:-}"
+if [ -n "$PROFILE" ]; then
+  export SPRING_PROFILES_ACTIVE="$PROFILE"
+fi
+
 if [ ! -f "$JAR" ]; then
   echo "[错误] 未找到 $JAR，请先执行: mvn clean package -DskipTests"
   exit 1

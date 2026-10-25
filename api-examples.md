@@ -168,11 +168,19 @@ curl -s http://localhost:8089/api/v1/ocr/tasks/<taskId>/text
 
 ## 10. 鉴权用法（当 `ocr.security.enabled=true`）
 
-所有 `/api/**` 接口（除 `/health`、`/doc-types`）需带 `X-Api-Key` 请求头：
+所有 `/api/**` 接口（除 `/health`、`/doc-types`、以及 `/api/v1/admin/**`）需带 `X-Api-Key` 请求头：
 
 ```bash
 curl -s -H "X-Api-Key: YOUR_API_KEY" -X POST http://localhost:8089/api/v1/ocr/recognize -F "file=@营业执照.jpg" -F "docType=business_license"
 ```
+
+API Key 是真正的「调用限制」维度：**每个 key 用自己的限流 QPS/突发，并可叠加每日配额与过期时间**，
+彼此互不影响。密钥可在 `application.yml` 的 `ocr.security.api-keys`（明文列表，快速起服务）或
+`ocr.security.key-specs`（带元数据，逐键限额/配额/过期）中配置，也可在运行时经管理接口创建/吊销
+（详见 README §5.6，接口在 `/api/v1/admin/keys`，由 `X-Admin-Key` 保护）。
+
+不开启鉴权时，限流回退为按客户端 IP 的全局令牌桶（默认 20 QPS / 40 突发）。
+
 
 ---
 

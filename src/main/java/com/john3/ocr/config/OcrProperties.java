@@ -263,7 +263,22 @@ public class OcrProperties {
 
     public static class Security {
         private boolean enabled = false;
+        /**
+         * 简单写法：直接列密钥明文（向后兼容，便于快速起服务）。
+         * 这些 key 自动启用，且使用全局默认限流/无每日配额。
+         * 生产建议改用 {@link #keySpecs} 逐键配置限额与过期时间。
+         */
         private List<String> apiKeys = new ArrayList<>();
+        /**
+         * 带元数据的密钥（推荐）：可逐键设置名称、启用状态、限流（QPS/突发）、
+         * 每日配额与过期时间。与 {@link #apiKeys} 去重合并（以密钥明文为键）。
+         */
+        private List<ApiKeySpec> keySpecs = new ArrayList<>();
+        /**
+         * 管理接口凭证：配置后 {@code /api/v1/admin/**} 需要请求头 {@code X-Admin-Key} 才能调用；
+         * 留空表示开发模式放行（不推荐生产）。
+         */
+        private String adminKey = "";
 
         public boolean isEnabled() {
             return enabled;
@@ -279,6 +294,98 @@ public class OcrProperties {
 
         public void setApiKeys(List<String> apiKeys) {
             this.apiKeys = apiKeys;
+        }
+
+        public List<ApiKeySpec> getKeySpecs() {
+            return keySpecs;
+        }
+
+        public void setKeySpecs(List<ApiKeySpec> keySpecs) {
+            this.keySpecs = keySpecs;
+        }
+
+        public String getAdminKey() {
+            return adminKey;
+        }
+
+        public void setAdminKey(String adminKey) {
+            this.adminKey = adminKey;
+        }
+    }
+
+    /**
+     * 带元数据的 API Key 配置项（对应 {@code ocr.security.key-specs} 的一个元素）。
+     * 所有限额字段均可为空：空表示「沿用全局默认」或「不限制」。
+     */
+    public static class ApiKeySpec {
+        /** 密钥明文（与 {@code ocr.security.api-keys} 同义，但可附带限额）。 */
+        private String key;
+        /** 调用方名称 / 备注，便于在管理接口里辨认。 */
+        private String name;
+        private boolean enabled = true;
+        /** 单 key 限流：每秒许可请求数；空或 <=0 沿用全局默认。 */
+        private Double permitsPerSecond;
+        /** 单 key 突发容量；空或 <=0 沿用全局默认。 */
+        private Integer burst;
+        /** 每日调用配额（自然日重置）；空或 <=0 表示不限制。 */
+        private Long dailyQuota;
+        /** 过期时间，ISO 日期或日期时间；空表示永不过期。 */
+        private String expiresAt;
+
+        public String getKey() {
+            return key;
+        }
+
+        public void setKey(String key) {
+            this.key = key;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Double getPermitsPerSecond() {
+            return permitsPerSecond;
+        }
+
+        public void setPermitsPerSecond(Double permitsPerSecond) {
+            this.permitsPerSecond = permitsPerSecond;
+        }
+
+        public Integer getBurst() {
+            return burst;
+        }
+
+        public void setBurst(Integer burst) {
+            this.burst = burst;
+        }
+
+        public Long getDailyQuota() {
+            return dailyQuota;
+        }
+
+        public void setDailyQuota(Long dailyQuota) {
+            this.dailyQuota = dailyQuota;
+        }
+
+        public String getExpiresAt() {
+            return expiresAt;
+        }
+
+        public void setExpiresAt(String expiresAt) {
+            this.expiresAt = expiresAt;
         }
     }
 

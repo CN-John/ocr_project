@@ -21,7 +21,9 @@
 #   JAVA_OPTS              默认 -Xms512m -Xmx2g -Duser.timezone=Asia/Shanghai
 #   SERVER_PORT=8089       监听端口（application.yml 里读的就是这个变量）
 #   OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100   边车地址
-# 其余参数（如 --spring.profiles.active=prod）原样传给 Spring Boot。
+#   PROFILE=local          激活的 Spring profile；默认 local 会加载 application-local.yml
+#                          （含本地密钥，已被 gitignore）。生产请用 PROFILE=prod 等正式 profile
+# 其余参数（如 --spring.profiles.active=prod）原样传给 Spring Boot，会覆盖 PROFILE。
 # =============================================================================
 set -euo pipefail
 
@@ -39,6 +41,11 @@ PID_FILE="$LOG_DIR/service.pid"
 # LOG_PATH 给 logback 用：error.log 与 shell 重定向落到同一个 logs/ 目录
 : "${LOG_PATH:=$LOG_DIR}"
 export SERVER_PORT OCR_ENGINE_HTTP_BASEURL LOG_PATH
+# 本地密钥隔离在 application-local.yml（已被 gitignore）。默认激活 local profile 自动加载；
+# 生产部署用 PROFILE=prod（或你的正式 profile），不要依赖本地文件。命令行 --spring.profiles.active
+# 优先级高于此环境变量，可临时覆盖。
+: "${PROFILE:=local}"
+export SPRING_PROFILES_ACTIVE="$PROFILE"
 
 if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
   JAVA_BIN="$JAVA_HOME/bin/java"
@@ -83,6 +90,7 @@ start_fg() {
   info "jar     $jar"
   info "opts    $JAVA_OPTS"
   info "port    $SERVER_PORT    engine $OCR_ENGINE_HTTP_BASEURL"
+  info "profile $PROFILE"
   local -a opts=()
   read -r -a opts <<<"$JAVA_OPTS"
   # exec 让 Ctrl+C 直达 JVM，不留外层 bash 进程
@@ -111,6 +119,7 @@ start_fg() {
   info "jar     $jar"
   info "opts    $JAVA_OPTS"
   info "port    $SERVER_PORT    engine $OCR_ENGINE_HTTP_BASEURL"
+  info "profile $PROFILE"
   local -a opts=()
   read -r -a opts <<<"$JAVA_OPTS"
   # exec 让 Ctrl+C 直达 JVM，不留外层 bash 进程
@@ -129,6 +138,7 @@ start_daemon() {
   rm -f "$PID_FILE"
   info "jar     $jar"
   info "port    $SERVER_PORT    engine $OCR_ENGINE_HTTP_BASEURL"
+  info "profile $PROFILE"
   local -a opts=()
   read -r -a opts <<<"$JAVA_OPTS"
   nohup "$JAVA_BIN" ${opts[@]+"${opts[@]}"} -jar "$jar" "$@" >>"$APP_LOG" 2>>"$ERR_LOG" &
