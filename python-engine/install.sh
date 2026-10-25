@@ -24,7 +24,7 @@
 #   1. 检查系统 / Python 版本（PaddlePaddle 3.x 需 Python 3.9+，推荐 3.10~3.12）
 #   2. 创建虚拟环境并安装 requirements.txt（含 paddlex[ocr]）
 #   3. 可选：预热模型并跑通 /health，确认依赖装全了
-#   4. 可选：生成 /etc/systemd/system/ocr-engine.service 并开机自启
+#   4. 可选：生成 /etc/systemd/system/ocr-engine@.service 并按核数启用 N 个实例
 # =============================================================================
 set -euo pipefail
 
@@ -227,44 +227,26 @@ fi
 if [ "$DO_WARMUP" = "1" ]; then
   info "预热模型（首次会下载 PP-OCR 模型到 ~/.paddlex，约需数分钟）..."
   mkdir -p "$SCRIPT_DIR/logs"
-  export OCR_ENGINE_HOST="$SERVICE_HOST" OCR_ENGINE_PORT="$SERVICE_PORT"
-  if bash "$SCRIPT_DIR/run.sh" start >/dev/null 2>&1; then
-    deadline=$((SECONDS + WARMUP_TIMEOUT))
-    ready=0
-    while [ $SECONDS -lt $deadline ]; do
-      if "$VPY" - "$SERVICE_HOST" "$SERVICE_PORT" <<'PY' >/dev/null 2>&1
-import json, sys, urllib.request
-host, port = sys.argv[1], sys.argv[2]
-if host in ("0.0.0.0", "::"):
-    host = "127.0.0.1"
-try:
-    data = json.load(urllib.request.urlopen("http://%s:%s/health" % (host, port), timeout=3))
-except Exception:
-    sys.exit(1)
-sys.exit(0 if data.get("ready") else 1)
-PY
-      then
-        ready=1
-        break
-      fi
-      sleep 3
-    done
-    if [ "$ready" = "1" ]; then
-      info "边车已就绪：http://$SERVICE_HOST:$SERVICE_PORT/health"
-    else
-      warn "预热超时（${WARMUP_TIMEOUT}s）。看日志：$SCRIPT_DIR/logs/engine.log"
-    fi
-    bash "$SCRIPT_DIR/run.sh" stop >/dev/null 2>&1 || true
+  # 预热的目的只是把模型下载/解包进缓存，和进程数无关，所以固定单进程跑一次：
+  # 多个进程同时首次下载最容易在 paddlex 缓存目录上互相拖住（实机就卡在这一步）。
+  export OCR_ENGINE_HOST="$SERVICE_HOST" OCR_ENGINE_PORT="$SERVICE_PORT" \
+         OCR_WORKERS=1 OCR_STARTUP_TIMEOUT="$WARMUP_TIMEOUT"
+  # run.sh start 会阻塞到模型加载完才返回，这里不用再轮询
+  if bash "$SCRIPT_DIR/run.sh" start; then
+    info "边车已就绪：http://$SERVICE_HOST:$SERVICE_PORT/health"
   else
-    warn "后台启动失败，跳过预热。可手动执行 ./run.sh 查看报错"
+    warn "预热失败或超时。看日志：$SCRIPT_DIR/logs/engine.$SERVICE_PORT.log"
   fi
+  bash "$SCRIPT_DIR/run.sh" stop >/dev/null 2>&1 || true
 fi
 
 # --------------------------------------------------------------- 4. systemd
 if [ "$DO_SYSTEMD" = "1" ]; then
   id -u "$SERVICE_USER" >/dev/null 2>&1 || die "运行用户不存在：$SERVICE_USER"
   SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
-  UNIT_PATH="/etc/systemd/system/ocr-engine.service"
+  UNIT_DIR="/etc/systemd/system"
+  # 模板单元：@ 后面是端口号，一个实例一个单元。命名带 @ 是因为 %i 只能用在模板单元里
+  UNIT_PATH="$UNIT_DIR/ocr-engine@.service"
   TMP_UNIT="$(mktemp)"
   trap 'rm -f "$TMP_UNIT"' EXIT
 
@@ -279,15 +261,11 @@ if [ "$DO_SYSTEMD" = "1" ]; then
   fi
   UNIT_OMP="${OMP_NUM_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
   if [ "$UNIT_OMP" -lt 1 ]; then UNIT_OMP=1; fi
-  UNIT_WORKER_FLAG=""
-  if [ "$UNIT_WORKERS" -gt 1 ]; then
-    UNIT_WORKER_FLAG="--workers $UNIT_WORKERS"
-  fi
   UNIT_INFER="${OCR_INFER_CONCURRENCY:-1}"
 
   cat >"$TMP_UNIT" <<EOF
 [Unit]
-Description=PaddleOCR 边车（OCR 识别引擎）
+Description=PaddleOCR 边车（OCR 识别引擎，端口 %i）
 After=network-online.target
 Wants=network-online.target
 
@@ -305,13 +283,13 @@ Environment=OCR_SEAL_STRATEGY=${OCR_SEAL_STRATEGY:-color}
 Environment=OCR_SEAL_LIGHT=${OCR_SEAL_LIGHT:-0}
 Environment=OCR_NO_SEAL_WARMUP=${OCR_NO_SEAL_WARMUP:-0}
 Environment=OCR_DET_LIMIT=${OCR_DET_LIMIT:-960}
-# 并发：$UNIT_WORKERS 个进程 × 每进程 $UNIT_OMP 个推理线程（≈ $UNIT_CPUS 核），
-# 每进程内同时只跑 $UNIT_INFER 个推理（Paddle predictor 非线程安全）
+# 并发：每个实例 $UNIT_OMP 个推理线程，计划启用 $UNIT_WORKERS 个实例（≈ $UNIT_CPUS 核），
+# 每实例内同时只跑 $UNIT_INFER 个推理（Paddle predictor 非线程安全）
 Environment=OMP_NUM_THREADS=$UNIT_OMP
 Environment=OCR_INFER_CONCURRENCY=$UNIT_INFER
 Environment=OCR_INFER_TIMEOUT=${OCR_INFER_TIMEOUT:-60}
-ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port $SERVICE_PORT $UNIT_WORKER_FLAG
-Restart=on-failure
+ExecStart=$VENV_DIR/bin/python -m uvicorn app:app --host $SERVICE_HOST --port %i --no-access-log
+Restart=always
 RestartSec=5
 # 模型加载 + 下载可能较慢，放宽启动超时
 TimeoutStartSec=600
@@ -321,13 +299,37 @@ SuccessExitStatus=143
 WantedBy=multi-user.target
 EOF
 
-  info "写入 $UNIT_PATH（用户 $SERVICE_USER，$SERVICE_HOST:$SERVICE_PORT）"
+  info "写入 $UNIT_PATH（模板单元，%i = 端口，用户 $SERVICE_USER）"
   $SUDO install -m 0644 "$TMP_UNIT" "$UNIT_PATH"
+
+  # 旧版本是单实例 ocr-engine.service，会和 %i 抢同一个端口，先停掉并清掉
+  if [ -f "$UNIT_DIR/ocr-engine.service" ]; then
+    warn "检测到旧的单实例 ocr-engine.service，停止并移除（避免与 ocr-engine@$SERVICE_PORT 抢端口）"
+    $SUDO systemctl disable --now ocr-engine >/dev/null 2>&1 || true
+    $SUDO rm -f "$UNIT_DIR/ocr-engine.service"
+  fi
+
   $SUDO systemctl daemon-reload
-  $SUDO systemctl enable --now ocr-engine
+
+  UNITS=""
+  for (( i = 0; i < UNIT_WORKERS; i++ )); do
+    UNITS="$UNITS ocr-engine@$(( SERVICE_PORT + i ))"
+  done
+  # shellcheck disable=SC2086
+  $SUDO systemctl enable --now $UNITS
   sleep 2
-  $SUDO systemctl --no-pager --lines=5 status ocr-engine || true
-  info "日志：journalctl -u ocr-engine -f"
+  for (( i = 0; i < UNIT_WORKERS; i++ )); do
+    $SUDO systemctl --no-pager --lines=3 status "ocr-engine@$(( SERVICE_PORT + i ))" || true
+  done
+
+  ENDPOINTS=""
+  for (( i = 0; i < UNIT_WORKERS; i++ )); do
+    ENDPOINTS="$ENDPOINTS${ENDPOINTS:+,}http://127.0.0.1:$(( SERVICE_PORT + i ))"
+  done
+  info "已启用 $UNIT_WORKERS 个实例，日志：journalctl -u 'ocr-engine@*' -f"
+  info "Java 侧 base-url 要与实例数一致："
+  echo "    export OCR_ENGINE_HTTP_BASEURL=$ENDPOINTS"
+  echo "    export OCR_MAX_INFLIGHT=$(( UNIT_WORKERS * UNIT_INFER ))"
   if [ "$SERVICE_USER" != "$(id -un)" ]; then
     warn "模型缓存位于 $SERVICE_USER 的 ~/.paddlex，若上面预热是以 $(id -un) 跑的，服务首次请求会重新下载"
   fi
@@ -336,9 +338,10 @@ fi
 cat <<EOF
 
   启动前台   ./run.sh
-  后台启动   ./run.sh start     （日志 logs/engine.log）
+  后台启动   ./run.sh start     （日志 logs/engine.<端口>.log）
   健康检查   curl http://$SERVICE_HOST:$SERVICE_PORT/health
   停止       ./run.sh stop
   重启       ./run.sh restart
+  状态       ./run.sh status
 EOF
 info "完成"

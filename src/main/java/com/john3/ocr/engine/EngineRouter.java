@@ -103,4 +103,16 @@ public class EngineRouter {
     public Set<String> availableEngines() {
         return new LinkedHashSet<>(candidates);
     }
+
+    /**
+     * 主引擎的端点列表，供健康检查展示。
+     * 边车跑 N 个进程时这里是 N 个地址（8100、8101…），少一个就说明边车降容了。
+     */
+    public List<String> primaryEndpoints() {
+        OcrEngine engine = engines.get(primaryName);
+        if (engine instanceof HttpOcrEngine httpEngine) {
+            return httpEngine.endpoints();
+        }
+        return new ArrayList<>();
+    }
 }

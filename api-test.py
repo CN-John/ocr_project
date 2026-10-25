@@ -193,9 +193,44 @@ def _probe_engine(url):
     return data
 
 
+def _probe_engines(base, spec):
+    """打印边车每个进程的状态。
+
+    压测前必须先确认「引擎是不是热的、有几个」——边车是多进程（一进程一端口），
+    只探 8100 会漏掉「配了 4 个地址但只起来 1 个进程」这种静默降容。
+    默认从 Java 的 /health.engineEndpoints 取实际在用的地址，也可以用 --engine-url 指定
+    （逗号分隔）。
+    """
+    urls = []
+    if spec in (None, "", "auto"):
+        status, raw = _get(f"{base}/api/v1/ocr/health")
+        if status == 200:
+            try:
+                urls = json.loads(raw).get("engineEndpoints") or []
+            except ValueError:
+                urls = []
+        if not urls:
+            urls = ["http://127.0.0.1:8100"]
+        print(f"边车端点（取自 Java 配置）：{len(urls)} 个")
+    else:
+        urls = [u.strip().rstrip("/") for u in spec.split(",") if u.strip()]
+
+    ready = 0
+    for url in urls:
+        data = _probe_engine(url)
+        if data and data.get("ready"):
+            ready += 1
+    if ready != len(urls):
+        print(f"[警告] 边车就绪 {ready}/{len(urls)} 个进程 —— 少于配置数，"
+              f"说明有进程没起来或还在加载，压测数据会失真；用 ./run.sh status 逐个看。")
+    else:
+        print(f"边车就绪 {ready}/{len(urls)} 个进程")
+    return ready, len(urls)
+
+
 def _run_load(base, args):
     print(f"压测目标 {base} · 文件 {os.path.basename(args.file)} · docType={args.doc_type}")
-    _probe_engine(args.engine_url)
+    _probe_engines(base, args.engine_url)
     print("提示：QPS 不再上涨、P99 开始陡增的那个并发值就是拐点，"
           "把 ocr.engine.max-in-flight 设成拐点附近（不要设到拐点之后）。")
 
@@ -233,8 +268,9 @@ def main():
     ap.add_argument("--sweep-max", type=int, default=32, help="扫描的最高并发，默认 32")
     ap.add_argument("--respect-rate-limit", action="store_true",
                     help="压测时不按线程分散 X-Api-Key（默认分散，避免 20 QPS 单桶限流干扰）")
-    ap.add_argument("--engine-url", default="http://127.0.0.1:8100",
-                    help="边车地址，用于压测前打印真实引擎状态；传空字符串可跳过")
+    ap.add_argument("--engine-url", default="auto",
+                    help="边车地址，逗号分隔可给多个；默认 auto = 取 Java /health.engineEndpoints；"
+                         "传空字符串跳过探活")
     args = ap.parse_args()
 
     if not args.file or not os.path.exists(args.file):

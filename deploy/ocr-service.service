@@ -1,7 +1,9 @@
 [Unit]
 Description=OCR Java 服务
-After=network.target ocr-engine.service
-Requires=ocr-engine.service
+After=network.target ocr-engine@8100.service
+# 只强依赖 8100 这一个实例：有它边车就算起来了，其余实例（8101…）各自独立启停，
+# 少一个只是少一路推理，不该把 Java 也拖住不起。
+Requires=ocr-engine@8100.service
 
 [Service]
 Type=simple

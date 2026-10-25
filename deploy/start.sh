@@ -22,7 +22,10 @@ echo "[1/2] 启动边车 127.0.0.1:8100 ..."
 echo "      (日志 $LOG_DIR/engine.log)"
 
 echo "[2/2] 启动 Java 服务 8089 ..."
-( cd "$ROOT" && nohup java -Xms512m -Xmx2g -Duser.timezone=Asia/Shanghai -jar "$JAR" \
+# 这里只起了一个边车进程，所以 base-url 固定成单地址：
+# application.yml 默认带 8100~8103，多出来的地址连不上会白连并刷 WARN。
+( cd "$ROOT" && OCR_ENGINE_HTTP_BASEURL="http://127.0.0.1:8100" OCR_MAX_INFLIGHT=1 \
+    nohup java -Xms512m -Xmx2g -Duser.timezone=Asia/Shanghai -jar "$JAR" \
     > "$LOG_DIR/service.log" 2>&1 & )
 echo "      (日志 $LOG_DIR/service.log)"
 

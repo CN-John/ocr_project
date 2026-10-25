@@ -29,15 +29,19 @@ ocr:
     # 主引擎异常时按顺序降级的引擎名（为空表示不降级）
     fallback: []
     # 全局在途识别上限：同步/异步/批量/PDF 逐页 所有入口加起来打到边车的并发。
-    # 取值 = 边车真正能并行推理的数量 = OCR_WORKERS × OCR_INFER_CONCURRENCY，
+    # 取值 = 边车真正能并行推理的数量 = 边车进程数 × OCR_INFER_CONCURRENCY，
     # 不是 CPU 核数（单个推理内部已吃满多线程）。
-    # 默认 2 而不是 6：设成比边车槽位多的值，多出来的请求只会在边车里排队，
-    # 排队时间算进调用方延迟（实测 6 路打进 1 槽位时 P50 拖到 122s 并大量超时）。
-    max-in-flight: ${OCR_MAX_INFLIGHT:2}
+    # 默认 4：边车默认 4 个进程（8100~8103），每进程 1 个推理槽位。改边车进程数要一起改。
+    # 设成比槽位多，多出来的请求只会在边车里排队，排队时间算进调用方延迟
+    # （实测 6 路打进 1 槽位时 P50 拖到 122s 并大量超时）。
+    max-in-flight: ${OCR_MAX_INFLIGHT:4}
     # 拿不到槽位最多等多久，超时返回 503 SERVICE_BUSY（而不是排到读超时）
     acquire-timeout-ms: ${OCR_ACQUIRE_TIMEOUT_MS:5000}
     http:
-      base-url: ${OCR_ENGINE_HTTP_BASEURL:http://127.0.0.1:8100}
+      # 支持逗号分隔多个地址：边车跑 N 个进程就是 8100~8100+N-1 这 N 个端口，
+      # 请求按轮询分发，某个进程崩了会自动跳过（连接级错误才换端点，HTTP 错误不重试）。
+      # 例：OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
+      base-url: ${OCR_ENGINE_HTTP_BASEURL:http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103}
       recognize-path: /v1/ocr
       seal-path: /v1/seal
       connect-timeout-ms: 3000

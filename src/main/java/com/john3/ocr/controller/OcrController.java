@@ -234,6 +234,8 @@ public class OcrController {
         body.put("runningTasks", taskService.runningTasks());
         body.put("engineInFlight", inFlightGuard.inFlight());
         body.put("engineMaxInFlight", inFlightGuard.maxConcurrent());
+        // 边车端点：多进程边车 = 多个端口。数量对不上就是有进程没起来或在启动中被跳过
+        body.put("engineEndpoints", engineRouter.primaryEndpoints());
         // 累计值：单看 inFlight 永远是 0（health 是另一个请求），
         // 要看闸门是否真的在起作用得看这三个数
         body.put("engineCalls", inFlightGuard.totalCalls());

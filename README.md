@@ -58,7 +58,7 @@ src/main/java/com/john3/ocr/
 build.sh             Spring Boot 打包（mvn package → target/*.jar）
 start.sh             Spring Boot 启停（PID + 日志，仅 Java 进程）
 deploy/              部署产物
-├── ocr-engine.service   边车 systemd unit
+├── ocr-engine@.service  边车 systemd 模板 unit（%i = 端口，一实例一单元）
 ├── ocr-service.service  Java systemd unit
 └── start.sh             一键拉起两个进程（nohup，无 PID 管理）
 python-engine/       PaddleOCR 边车（FastAPI）
@@ -391,7 +391,7 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
 |---|---|---|
 | `ocr.engine.primary` | http | 主引擎名 |
 | `ocr.engine.fallback` | [] | 降级顺序 |
-| `ocr.engine.http.base-url` | http://127.0.0.1:8100 | 边车地址 |
+| `ocr.engine.http.base-url` | 8100~8103 四个地址 | 边车地址，**逗号分隔可写多个**（一进程一端口），轮询+失效转移 |
 | `ocr.preprocess.dpi` | 200 | PDF 栅格化 DPI |
 | `ocr.preprocess.max-pages` | 20 | 单次最大页数，超出截断并告警 |
 | `ocr.preprocess.max-edge` | 2600 | 长边缩放上限 |
@@ -399,7 +399,7 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
 | `ocr.limits.max-file-bytes` | 30MB | 业务侧文件上限 |
 | `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权 |
 | `ocr.rate-limit.*` | 20 QPS / 40 突发 | 按 API Key 或 IP 的令牌桶 |
-| `ocr.engine.max-in-flight` | 2 | **全局识别并发上限**（同步/异步/批量/逐页共用），应等于边车槽位数 |
+| `ocr.engine.max-in-flight` | 4 | **全局识别并发上限**（同步/异步/批量/逐页共用），应等于「边车进程数 × 每进程推理并发」 |
 | `ocr.engine.acquire-timeout-ms` | 5000 | 拿不到槽位的等待上限，超时 503 |
 | `ocr.engine.http.read-timeout-ms` | 180000 | 单页/单图读超时，别设成几分钟（会占死 Tomcat 线程） |
 | `ocr.parallel.page-pool-size` | 0 | PDF 逐页并行线程数，0 表示同 `max-in-flight` |
@@ -533,33 +533,38 @@ cd python-engine
 
 ### 9.3 用 systemd 托管（推荐生产）
 
-仓库 `deploy/` 下已提供两个 unit 文件，按需改路径后安装：
+仓库 `deploy/` 下已提供 unit 文件，按需改路径后安装。边车是**模板单元**，`@` 后面填端口，
+启几个实例就有几个进程、几个推理槽位：
 
 ```bash
-sudo cp deploy/ocr-engine.service  /etc/systemd/system/
+sudo cp deploy/ocr-engine@.service /etc/systemd/system/
 sudo cp deploy/ocr-service.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now ocr-engine
+# 4 个进程 = 4 个端口；8 核机器只起一个 @8100 就够
+sudo systemctl enable --now ocr-engine@8100 ocr-engine@8101 ocr-engine@8102 ocr-engine@8103
 sudo systemctl enable --now ocr-service
 ```
 
-边车的 unit 也可以由脚本按**实际安装路径**自动生成（不用手工改 `/opt/ocr`）：
+边车的 unit 也可以由脚本按**实际安装路径**自动生成（不用手工改 `/opt/ocr`，会按核数算好实例数）：
 
 ```bash
 cd python-engine
-sudo ./install.sh --systemd --port 8100     # 生成 /etc/systemd/system/ocr-engine.service 并开机自启
+sudo ./install.sh --systemd --port 8100     # 生成 /etc/systemd/system/ocr-engine@.service 并按核数启用
 ```
 
 常用运维：
 
 ```bash
-sudo systemctl status ocr-engine ocr-service
+sudo systemctl status 'ocr-engine@*' ocr-service
 sudo journalctl -u ocr-service -f          # 看 Java 日志
-sudo journalctl -u ocr-engine  -f         # 看边车日志
+sudo journalctl -u 'ocr-engine@*' -f       # 看全部边车进程日志
+sudo journalctl -u ocr-engine@8101 -f      # 只看某一个进程
 ```
 
-- `ocr-service` 用 `Requires=ocr-engine.service` + `After=`，保证边车先起。
-- 边车只绑 `127.0.0.1:8100`，不对外暴露；Java 监听 `8089`。
+- `ocr-service` 用 `Requires=ocr-engine@8100.service` + `After=`，保证边车先起（其余实例各自独立）。
+- 边车只绑 `127.0.0.1:8100~8103`，不对外暴露；Java 监听 `8089`。
+- **Java 的 base-url 必须写全端口**：`OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,...,:8103`，
+  并让 `OCR_MAX_INFLIGHT` 与「实例数 × `OCR_INFER_CONCURRENCY`」一致。
 - 配置经环境变量注入：`OCR_ENGINE_HTTP_BASEURL`（边车地址）、`OCR_SECURITY_ENABLED`（鉴权开关）、
   `OCR_LANG` / `OCR_ENABLE_MKLDNN` / `OCR_ENABLE_TABLE` / `OCR_ENABLE_SEAL`
   （边车开关）、`OCR_SEAL_STRATEGY` / `OCR_SEAL_MAX_CANDIDATES`（印章策略）、
@@ -615,7 +620,7 @@ systemd 部署时 `app.log` 由 journal 承担（`journalctl -u ocr-service -f`�
 | 组件 | 端口 | 绑定 | 说明 |
 |---|---|---|---|
 | ocr-service (Java) | 8089 | 0.0.0.0 | 对外服务端口；如需公网，前置 Nginx 反代 |
-| ocr-engine (边车) | 8100 | 127.0.0.1 | 仅本机回环，不对外 |
+| ocr-engine (边车) | 8100~8103 | 127.0.0.1 | 一进程一端口，仅本机回环，不对外 |
 
 ```bash
 curl http://localhost:8089/api/v1/ocr/health   # 应返回 status=UP
@@ -663,7 +668,7 @@ curl http://127.0.0.1:8100/health     # "ready": true 即就绪
 ```bash
 cd python-engine
 sudo ./install.sh --sysdeps --systemd --mirror
-sudo systemctl status ocr-engine
+sudo systemctl status 'ocr-engine@*'
 ```
 
 `install.sh` 参数：
@@ -672,7 +677,7 @@ sudo systemctl status ocr-engine
 |---|---|
 | `--mirror` | PyPI 走阿里云镜像 |
 | `--gpu cuda118` / `--gpu cuda126` | 装 `paddlepaddle-gpu`（按 CUDA 版本选官方源）；不传为 CPU 版 |
-| `--systemd` | 生成 `/etc/systemd/system/ocr-engine.service`（路径/用户/端口按实际填）并 `enable --now` |
+| `--systemd` | 生成 `/etc/systemd/system/ocr-engine@.service`（路径/用户/端口按实际填），按核数启用 N 个实例并开机自启 |
 | `--sysdeps`（旧名 `--apt`） | 按包管理器补系统库：apt 装 `python3-venv libgl1 libglib2.0-0 libgomp1`；dnf/yum 装 `mesa-libGL glib2 libgomp libgfortran gcc`（Rocky/RHEL） |
 | `--python PATH` / `--venv PATH` | 指定解释器 / 虚拟环境目录 |
 | `--host` / `--port` / `--user` | systemd 服务的监听地址、端口、运行用户（默认 `127.0.0.1` / `8100` / `sudo` 前的登录用户） |
@@ -681,10 +686,10 @@ sudo systemctl status ocr-engine
 `run.sh` 子命令：
 
 ```bash
-./run.sh          # 前台，Ctrl+C 退出；加 --reload 热重载
-./run.sh start    # 后台：PID 写 logs/engine.pid，日志 logs/engine.log
-./run.sh status   # 进程状态 + /health
-./run.sh logs     # tail -f 日志
+./run.sh          # 前台单进程，Ctrl+C 退出；加 --reload 热重载
+./run.sh start    # 后台启动 OCR_WORKERS 个进程：PID logs/engine.<端口>.pid，日志 logs/engine.<端口>.log
+./run.sh status   # 逐个查看进程状态 + /health
+./run.sh logs     # 同时 tail -f 全部进程日志
 ./run.sh stop | restart
 ```
 
@@ -697,7 +702,8 @@ sudo systemctl status ocr-engine
 
 1. 模型缓存落**运行用户**的 `~/.paddlex`。`sudo ./install.sh --systemd` 生成的服务用户是 `SUDO_USER`，
    若与实际执行预热的用户不一致，服务首次请求会重新下载模型（脚本结束时会提示）。
-2. `OCR_WORKERS>1` 时每个进程各加载一份模型，内存按倍数增长；单机建议单进程，扩容靠多实例 / 多机。
+2. `OCR_WORKERS>1` 时是一进程一端口（8100、8101…），每个进程各加载一份模型，内存按倍数增长；
+   Java 侧 base-url 要写全端口。8 核机器默认 `OCR_WORKERS=1`。
 3. GPU 版要求驱动与 CUDA 运行时匹配（`nvidia-smi` 能出卡）；Tesla P4（sm_61）只能用 **CUDA 11.8** 的 wheel，
    即 `--gpu cuda118`。
 4. `install.sh` 只装依赖、不改系统配置；除 `--sysdeps`（装系统库）与 `--systemd`（写 unit + 启服务）外不需要 root。
@@ -765,8 +771,8 @@ sudo -u ocr -H bash -lc 'cd /opt/ocr/app/python-engine && ./install.sh --mirror 
 ```bash
 cd /opt/ocr/app/python-engine
 sudo ./install.sh --systemd --user ocr --no-warmup
-sudo systemctl status ocr-engine
-journalctl -u ocr-engine -f
+sudo systemctl status 'ocr-engine@*'
+journalctl -u 'ocr-engine@*' -f
 ```
 
 `--no-warmup` 是因为第 4 步已预热；重复执行会复用 `.venv`，pip 只会做依赖检查。
@@ -825,7 +831,7 @@ curl http://127.0.0.1:8089/api/v1/ocr/health       # status=UP
 
 ```bash
 sudo -u ocr -H git -C /opt/ocr/app pull
-sudo systemctl restart ocr-engine ocr-service
+sudo systemctl restart 'ocr-engine@*' ocr-service
 ```
 
 依赖没变就不用重跑 `install.sh`；`requirements.txt` 有改动时再执行一次第 4 步（`--no-warmup` 可跳过预热）。
@@ -845,22 +851,29 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 （`/recognize`、`/tasks`、`/batch`、PDF 逐页并行），所有调用都要先领一个槽位；
 领不到等 5s 仍无空位就返回 **503 SERVICE_BUSY**，而不是排队到 180s 读超时。
 
-取值建议：`max-in-flight = OCR_WORKERS × OCR_INFER_CONCURRENCY`，最多 +1 掩盖预处理空档；
+取值建议：`max-in-flight = 边车进程数 × OCR_INFER_CONCURRENCY`，最多 +1 掩盖预处理空档；
 **不要按 CPU 核数拍，也不要"反正大了不亏"**。设得比边车槽位多，多出来的请求只会在边车里排队，
 排队时间会一分不少地算进调用方延迟——实测 6 路打进 1 个槽位时 P50 从 6s 拖到 122s，
-还伴随大量超时。默认 2 就是"1 个在算 + 1 个在等"。
+还伴随大量超时。默认 4 = 边车默认跑 4 个进程（8100~8103），**改边车进程数要同步改这个值**。
 
 ### 10.2 边车侧
 
-`python-engine/run.sh` 不再写死单进程：
+边车是**一进程一端口**：`OCR_WORKERS=4` 就是 8100、8101、8102、8103 四个独立进程，
+各自一份模型、各自一个推理槽位、各自一个日志文件。
+
+> 为什么不用 `uvicorn --workers N`：它把 N 个子进程的输出混进同一个流，某个进程起不来时
+> 既看不出是哪个、也看不到它的报错；进程挂掉后它也不会补起，静默降容。实机就在
+> 「4 进程卡在 3/4」上耗了两轮——日志里全是别的 worker 的输出和上一次 stop 的
+> `Termination signal`，根本定位不到。改成一进程一端口后，谁慢谁死一眼可见。
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `OCR_WORKERS` | `nproc/8`，限 1~4 | 进程数。每个进程一份模型（约 1.5~2GB RSS） |
+| `OCR_WORKERS` | `nproc/8`，限 1~4 | 进程数 = 端口个数。每个进程一份模型（约 1.5~2GB RSS） |
+| `OCR_ENGINE_PORT` | 8100 | **起始**端口，第 i 个进程用 `8100+i` |
 | `OMP_NUM_THREADS` | `nproc / OCR_WORKERS` | 每进程推理线程数，保证 进程×线程 ≈ 核数 |
 | `OCR_INFER_CONCURRENCY` | 1 | 单进程内同时推理的请求数 |
 | `OCR_INFER_TIMEOUT` | 60 | 排队等推理槽位的最长秒数，超时返回 503 |
-| `OCR_STARTUP_TIMEOUT` | 300 | `start/restart` 等待所有进程加载完模型的最长秒数 |
+| `OCR_STARTUP_TIMEOUT` | 300 | 每个进程加载完模型的最长秒数（首次下载模型时调大） |
 
 `OCR_INFER_CONCURRENCY` 默认 1 不是保守，是**必须**：Paddle 的 predictor 不是线程安全的，
 FastAPI 的同步端点跑在 40 线程池里，没有这层闸门时最多 40 个线程会同时进同一个 predictor，
@@ -870,15 +883,28 @@ FastAPI 的同步端点跑在 40 线程池里，没有这层闸门时最多 40 �
 **8 核机器自动算出来是 `OCR_WORKERS=1`**——此时并发改造等于没生效，吞吐就是 `1 ÷ 单张耗时`，
 想再快只能换机器、上 GPU 或换小模型，调参数没用。
 
-`./run.sh start|restart` 现在会**阻塞到所有 worker 都加载完模型**才返回（`/health` 带 `pid`，
-按 pid 去重数进程）。不要跳过这一步就去压测：uvicorn 的父进程在子进程就绪前就开始接连接了，
-打到还在加载模型的进程上会得到"一会儿 6s、一会儿 30s、偶尔超时"的假数据。
+Java 侧的 `ocr.engine.http.base-url` 支持逗号分隔，**数量必须与进程数一致**：
+
+```bash
+export OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
+export OCR_MAX_INFLIGHT=4
+```
+
+请求按轮询分发；连不上的端点会冷却 15s 并自动跳过（所以多配了地址也不会把请求打死，
+但会白连一次并刷 WARN）。`/health` 里的 `engineEndpoints` 就是实际在用的地址列表，
+数量对不上就是边车降容了。
+
+`./run.sh start|restart` 会**串行启动**每个进程，并逐个等到 `/health.ready` 才继续，
+最后打印「就绪 N/N」和该配的 base-url；任何进程没起来就打印它**自己那个日志文件**的末尾，
+不再需要从混流日志里猜。启动总耗时 = N × 单进程加载时间，别 Ctrl+C。
 
 注意多进程的代价：
-- **内存**：每进程一份模型，4 进程约 6~8GB RSS（模型缓存 `~/.paddlex` 共享，不会重复下载）；
-- **启动**：每个进程都要各自加载一遍模型，冷启动时间约为单进程的 N 倍
-  （`deploy/ocr-engine.service` 的 `TimeoutStartSec=600` 就是给这个留的余量）；
-- **改配置后必须整组重启**：`./run.sh restart` 会一起换掉所有 worker，不会出现新旧模型混跑。
+- **内存**：每进程一份模型，4 进程约 6~8GB RSS（模型缓存 `~/.paddlex` 共享，不重复下载）；
+- **端口**：占 8100~8103，Java 侧 base-url 漏写一个就等于少一进程的算力，
+  多写一个（边车没起那么多）会白连并刷 WARN；
+- **启动**：串行启动，冷启动时间约为单进程的 N 倍
+  （systemd 模板单元的 `TimeoutStartSec=600` 就是给这个留的余量）；
+- **改配置后必须整组重启**：`./run.sh restart` 会一起换掉所有进程，不会新旧模型混跑。
 
 ### 10.3 怎么定 `max-in-flight`
 
@@ -907,8 +933,9 @@ QPS 不再上涨、P99 开始陡增的那一档就是拐点（上面是 4 → 8 
 压测脚本默认给每个线程一个独立的 `X-Api-Key`（令牌桶按 key 分桶），避免 20 QPS 的单桶限流
 掩盖真实能力；要专门测限流本身，加 `--respect-rate-limit`。
 
-压测**开跑前**会先探一次边车 `/health`，打印 `pid / ready / infer / mkldnn`；
-`ready=false` 会直接告警。失败响应体会跟着每档结果一起打出来，别只看状态码——
+压测**开跑前**会先探边车 `/health`，逐个打印每个进程的 `pid / ready / infer / mkldnn`——
+地址取自 Java `/health.engineEndpoints`，所以「配了 4 个地址、只起来 1 个进程」会当场报
+`边车就绪 1/4`。`ready=false` 直接告警。失败响应体会跟着每档结果一起打出来，别只看状态码——
 500 里写着 `识别引擎 HTTP 503: ...` 时，说明是过载排队超时，不是识别出错。
 
 **一张典型的"看起来改坏了"的表**（8 核机器，`max-in-flight=6`，边车 1 个槽位）：
@@ -947,7 +974,8 @@ QPS 不再上涨、P99 开始陡增的那一档就是拐点（上面是 4 → 8 
 
 - 任务状态在内存里（`ConcurrentHashMap`），多实例部署要换 Redis；
 - 令牌桶是单实例内存态，多机需要在网关或 Redis 上做；
-- 边车再多就只能加机器（`ocr.engine.http.base-url` 指向 LB，但降级顺序与健康探测还没做多实例感知）。
+- 边车横向扩容目前靠 Java 侧地址列表（轮询 + 15s 冷却跳过），还没有主动健康探测与权重；
+  再往上是多机 + Nginx upstream。
 
 ## 11. 生产注意事项
 
