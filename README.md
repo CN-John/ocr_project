@@ -399,8 +399,9 @@ curl -X POST http://localhost:8089/api/v1/ocr/summary \
 | `ocr.limits.max-file-bytes` | 30MB | 业务侧文件上限 |
 | `ocr.security.enabled` / `api-keys` | false / [] | `X-Api-Key` 鉴权 |
 | `ocr.rate-limit.*` | 20 QPS / 40 突发 | 按 API Key 或 IP 的令牌桶 |
-| `ocr.engine.max-in-flight` | 6 | **全局识别并发上限**（同步/异步/批量/逐页共用） |
+| `ocr.engine.max-in-flight` | 2 | **全局识别并发上限**（同步/异步/批量/逐页共用），应等于边车槽位数 |
 | `ocr.engine.acquire-timeout-ms` | 5000 | 拿不到槽位的等待上限，超时 503 |
+| `ocr.engine.http.read-timeout-ms` | 180000 | 单页/单图读超时，别设成几分钟（会占死 Tomcat 线程） |
 | `ocr.parallel.page-pool-size` | 0 | PDF 逐页并行线程数，0 表示同 `max-in-flight` |
 | `ocr.parallel.batch-pool-size` | 3 | `/batch` 多文件并行线程数 |
 | `ocr.parallel.queue-capacity` | 32 | 池的排队上限，满了由提交线程自己跑 |
@@ -844,8 +845,10 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 （`/recognize`、`/tasks`、`/batch`、PDF 逐页并行），所有调用都要先领一个槽位；
 领不到等 5s 仍无空位就返回 **503 SERVICE_BUSY**，而不是排队到 180s 读超时。
 
-取值建议：`max-in-flight ≈ OCR_WORKERS × OCR_INFER_CONCURRENCY`，可以略大 1~2
-（掩盖预处理空档），但不要按 CPU 核数拍。32 核机器默认 `4 进程 × 1 = 4~6`。
+取值建议：`max-in-flight = OCR_WORKERS × OCR_INFER_CONCURRENCY`，最多 +1 掩盖预处理空档；
+**不要按 CPU 核数拍，也不要"反正大了不亏"**。设得比边车槽位多，多出来的请求只会在边车里排队，
+排队时间会一分不少地算进调用方延迟——实测 6 路打进 1 个槽位时 P50 从 6s 拖到 122s，
+还伴随大量超时。默认 2 就是"1 个在算 + 1 个在等"。
 
 ### 10.2 边车侧
 
@@ -856,12 +859,20 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 | `OCR_WORKERS` | `nproc/8`，限 1~4 | 进程数。每个进程一份模型（约 1.5~2GB RSS） |
 | `OMP_NUM_THREADS` | `nproc / OCR_WORKERS` | 每进程推理线程数，保证 进程×线程 ≈ 核数 |
 | `OCR_INFER_CONCURRENCY` | 1 | 单进程内同时推理的请求数 |
+| `OCR_INFER_TIMEOUT` | 60 | 排队等推理槽位的最长秒数，超时返回 503 |
+| `OCR_STARTUP_TIMEOUT` | 300 | `start/restart` 等待所有进程加载完模型的最长秒数 |
 
 `OCR_INFER_CONCURRENCY` 默认 1 不是保守，是**必须**：Paddle 的 predictor 不是线程安全的，
 FastAPI 的同步端点跑在 40 线程池里，没有这层闸门时最多 40 个线程会同时进同一个 predictor，
 轻则文字错乱、重则进程崩。想提高吞吐请加进程，不要加这个数。
 
 32 核 / 251GB 的机器：`OCR_WORKERS=4`、`OMP_NUM_THREADS=8`（run.sh 自动算出来的就是这组）。
+**8 核机器自动算出来是 `OCR_WORKERS=1`**——此时并发改造等于没生效，吞吐就是 `1 ÷ 单张耗时`，
+想再快只能换机器、上 GPU 或换小模型，调参数没用。
+
+`./run.sh start|restart` 现在会**阻塞到所有 worker 都加载完模型**才返回（`/health` 带 `pid`，
+按 pid 去重数进程）。不要跳过这一步就去压测：uvicorn 的父进程在子进程就绪前就开始接连接了，
+打到还在加载模型的进程上会得到"一会儿 6s、一会儿 30s、偶尔超时"的假数据。
 
 注意多进程的代价：
 - **内存**：每进程一份模型，4 进程约 6~8GB RSS（模型缓存 `~/.paddlex` 共享，不会重复下载）；
@@ -895,6 +906,31 @@ QPS 不再上涨、P99 开始陡增的那一档就是拐点（上面是 4 → 8 
 
 压测脚本默认给每个线程一个独立的 `X-Api-Key`（令牌桶按 key 分桶），避免 20 QPS 的单桶限流
 掩盖真实能力；要专门测限流本身，加 `--respect-rate-limit`。
+
+压测**开跑前**会先探一次边车 `/health`，打印 `pid / ready / infer / mkldnn`；
+`ready=false` 会直接告警。失败响应体会跟着每档结果一起打出来，别只看状态码——
+500 里写着 `识别引擎 HTTP 503: ...` 时，说明是过载排队超时，不是识别出错。
+
+**一张典型的"看起来改坏了"的表**（8 核机器，`max-in-flight=6`，边车 1 个槽位）：
+
+```
+ 并发      QPS      P50      P95      P99    成功率      状态码
+    1     0.06     6.00    27.22    27.22    50.0%   200=1 500=1
+    4     0.11    25.55    57.52    57.52    25.0%   200=2 500=6
+   16     0.12    71.02   128.18   148.44    38.9%   200=7 500=11
+   32     0.18   122.90   180.10   180.11    17.6%   0=4 200=6 500=24
+```
+
+怎么读：
+- **QPS 一条水平线、P50 随并发线性上涨** → 全程只有 1 路并行，纯排队。
+  `P50 ≈ 并发 × 单张耗时` 就是单槽位的铁证（32 × 6s ≈ 190s）；
+- **P50 卡在 122s、500 一堆** → 边车 `OCR_INFER_TIMEOUT=120` 排队超时返回 503，
+  Java 侧又把它折成 500（现在已改成原样返回 503）；
+- **状态码 0** → 客户端自己等到 180s 超时（`_send` 的 timeout），比服务端的 503 还慢，
+  说明有请求彻底卡死，不只是慢。
+
+对上表这种形态，调 `max-in-flight` 没用（本来就 1 路），要动的是机器/模型，
+或者干脆把 `max-in-flight` 降到 1~2，让第 2 个请求 5s 就拿到 503，而不是陪跑 2 分钟。
 
 ### 10.4 已做的三处并行
 

@@ -962,6 +962,9 @@ def health() -> Dict[str, Any]:
     return {
         "status": "UP",
         "mode": "paddleocr",
+        # 多进程（--workers N）时每个进程各答各的，带上 pid 才能从外面确认
+        # 到底有几个进程真正加载完模型；run.sh 的启动等待就是靠它数进程的。
+        "pid": os.getpid(),
         "language": DEFAULT_LANG,
         "ready": len(_ocr_engines) > 0,
         "tableEnabled": ENABLE_TABLE,

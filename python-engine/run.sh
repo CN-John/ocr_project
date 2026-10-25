@@ -21,6 +21,8 @@
 #   OMP_NUM_THREADS=<自动>     每个进程的推理线程数，默认 nproc / OCR_WORKERS，
 #                              保证 进程数 × 线程数 ≈ 核数，避免多进程各自开满核造成超订。
 #   OCR_INFER_CONCURRENCY=1    单进程内同时推理的请求数；只有确认模型线程安全时才调大
+#   OCR_INFER_TIMEOUT=60       进程内排队等推理槽位的最长秒数，超时返回 503（快速失败）
+#   OCR_STARTUP_TIMEOUT=300    start/restart 等待所有进程加载完模型的最长秒数
 #   OCR_ENABLE_MKLDNN=0        oneDNN 加速，默认关（Paddle 3.x 的 PIR + oneDNN 在部分
 #                              CPU 上直接 500；确认本机没问题再设 1）
 # 其余 OCR_* 开关见 app.py 文件头注释。
@@ -57,6 +59,8 @@ if [ -z "${OMP_NUM_THREADS:-}" ]; then
 fi
 
 : "${OCR_INFER_CONCURRENCY:=1}"
+: "${OCR_INFER_TIMEOUT:=60}"
+: "${OCR_STARTUP_TIMEOUT:=300}"
 : "${OCR_ENABLE_MKLDNN:=0}"
 : "${OCR_ENABLE_TABLE:=0}"
 : "${OCR_ENABLE_SEAL:=0}"
@@ -67,7 +71,8 @@ fi
 : "${OCR_DET_LIMIT:=960}"
 export OCR_LANG OCR_ENABLE_MKLDNN OCR_ENABLE_TABLE OCR_ENABLE_SEAL \
        OCR_SEAL_LIGHT OCR_NO_SEAL_WARMUP OCR_SEAL_STRATEGY \
-       OCR_SEAL_MODEL_DET OCR_DET_LIMIT OCR_INFER_CONCURRENCY OMP_NUM_THREADS
+       OCR_SEAL_MODEL_DET OCR_DET_LIMIT OCR_INFER_CONCURRENCY OCR_INFER_TIMEOUT \
+       OMP_NUM_THREADS
 
 PY=""
 
@@ -124,7 +129,7 @@ banner() {
        "lang=$OCR_LANG mkldnn=$OCR_ENABLE_MKLDNN table=$OCR_ENABLE_TABLE" \
        "seal=$OCR_ENABLE_SEAL($OCR_SEAL_STRATEGY) light=$OCR_SEAL_LIGHT" \
        "nowarmup=$OCR_NO_SEAL_WARMUP det_limit=$OCR_DET_LIMIT workers=$OCR_WORKERS" \
-       "omp=$OMP_NUM_THREADS infer=$OCR_INFER_CONCURRENCY"
+       "omp=$OMP_NUM_THREADS infer=$OCR_INFER_CONCURRENCY wait=${OCR_INFER_TIMEOUT}s"
 }
 
 start_fg() {
@@ -140,6 +145,59 @@ is_running() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+# 等待所有 worker 都完成模型加载。
+#
+# 为什么必须有这一步：`--workers N` 时每个进程各自加载一份模型（数十秒），而 uvicorn
+# 的父进程在子进程就绪前就已经开始接受连接了。此时压测/上线会打到还在加载模型的进程上，
+# 表现是「有些请求 6s、有些 30s 甚至超时 500」，看起来像并发改造把性能改坏了，
+# 实际只是量到了冷启动。所以 start/restart 必须阻塞到 N 个进程都 ready 才算启动完成。
+wait_ready() {
+  local h
+  h="$(probe_host)"
+  echo "[ocr-engine] 等待模型加载就绪（$OCR_WORKERS 个进程，最多 ${OCR_STARTUP_TIMEOUT}s）..."
+  "$PY" - "$h" "$OCR_ENGINE_PORT" "$OCR_WORKERS" "$OCR_STARTUP_TIMEOUT" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+
+host, port, want, timeout = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+url = f"http://{host}:{port}/health"
+deadline = time.time() + timeout
+seen = {}
+last_note = 0.0
+
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            data = json.load(resp)
+        pid = data.get("pid")
+        if data.get("ready") and pid is not None:
+            seen[pid] = data
+            if len(seen) >= want:
+                break
+    except Exception:
+        pass
+    now = time.time()
+    if now - last_note >= 10:
+        print(f"    加载中... 已就绪 {len(seen)}/{want} 个进程，剩余 {int(deadline - now)}s")
+        last_note = now
+    time.sleep(1)
+
+if len(seen) >= want:
+    snap = next(iter(seen.values()))
+    print(f"[ocr-engine] 已就绪：{len(seen)}/{want} 个进程，"
+          f"mkldnn={snap.get('mkldnn')} infer={snap.get('inferConcurrency')} "
+          f"langs={snap.get('loadedLanguages')}")
+    sys.exit(0)
+
+print(f"[ocr-engine] 警告：{timeout:.0f}s 内只等到 {len(seen)}/{want} 个进程就绪。"
+      f"服务可能仍在加载模型，现在压测会得到偏慢且无规律的结果；"
+      f"先用 ./run.sh logs 看加载进度。", file=sys.stderr)
+sys.exit(3)
+PY
+}
+
 start_daemon() {
   mkdir -p "$LOG_DIR"
   if is_running; then
@@ -152,7 +210,7 @@ start_daemon() {
   nohup "$PY" -m uvicorn "${UVICORN_ARGS[@]}" "$@" >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   echo "[ocr-engine] 已后台启动 pid=$(cat "$PID_FILE")，日志 $LOG_FILE"
-  echo "[ocr-engine] 模型加载需数十秒，用 ./run.sh status 查看就绪状态"
+  wait_ready || true
 }
 
 stop_daemon() {

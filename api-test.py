@@ -102,6 +102,7 @@ def _load_once(base, args, api_key):
 
     latencies = []
     codes = {}
+    samples = {}   # 状态码 -> 首个失败响应体，用来定位 500 的真实原因
     lock = threading.Lock()
     deadline = time.time() + args.duration
 
@@ -109,15 +110,20 @@ def _load_once(base, args, api_key):
         key = None if args.respect_rate_limit else f"loadtest-{index}"
         local_latencies = []
         local_codes = {}
+        local_samples = {}
         while time.time() < deadline:
             started = time.time()
-            status, _raw = _post_multipart(url, fields, files, api_key=key)
+            status, raw = _post_multipart(url, fields, files, api_key=key)
             local_latencies.append(time.time() - started)
             local_codes[status] = local_codes.get(status, 0) + 1
+            if status != 200 and status not in local_samples:
+                local_samples[status] = (raw or "")[:600]
         with lock:
             latencies.extend(local_latencies)
             for code, count in local_codes.items():
                 codes[code] = codes.get(code, 0) + count
+            for code, body in local_samples.items():
+                samples.setdefault(code, body)
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True)
                for i in range(args.concurrency)]
@@ -143,6 +149,7 @@ def _load_once(base, args, api_key):
         "p99": _percentile(latencies, 99),
         "max": latencies[-1] if latencies else 0.0,
         "codes": codes,
+        "samples": samples,
         "success_rate": (ok / total * 100.0) if total else 0.0,
     }
 
@@ -155,10 +162,40 @@ def _print_load(result):
     print(f"延迟(秒) min {result['min']:.2f} / P50 {result['p50']:.2f} / "
           f"P95 {result['p95']:.2f} / P99 {result['p99']:.2f} / max {result['max']:.2f}")
     print(f"状态码 {codes}")
+    for code, body in sorted(result["samples"].items()):
+        print(f"  --- 失败样本 {code} ---")
+        for line in body.splitlines():
+            print(f"  {line}")
+
+
+def _probe_engine(url):
+    """打印边车的真实状态。压测结果异常时，第一件要确认的就是「引擎是不是热的」。
+
+    边车默认只监听 127.0.0.1，所以这里必须从本机回环探活，不能用对外 IP。
+    """
+    if not url:
+        return None
+    status, raw = _get(url.rstrip("/") + "/health")
+    if status != 200:
+        print(f"[警告] 边车 {url} 探活失败（HTTP {status}）：{raw[:200]}")
+        print("       边车默认只绑 127.0.0.1，请在本机执行；确认进程在跑：./run.sh status")
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        print(f"[警告] 边车 {url}/health 返回非 JSON：{raw[:200]}")
+        return None
+    print(f"边车状态 pid={data.get('pid')} ready={data.get('ready')} "
+          f"infer={data.get('inferConcurrency')} mkldnn={data.get('mkldnn')} "
+          f"langs={data.get('loadedLanguages')}")
+    if not data.get("ready"):
+        print("[警告] 边车 ready=false：模型还没加载完，现在压测量到的是冷启动，数据没有意义。")
+    return data
 
 
 def _run_load(base, args):
     print(f"压测目标 {base} · 文件 {os.path.basename(args.file)} · docType={args.doc_type}")
+    _probe_engine(args.engine_url)
     print("提示：QPS 不再上涨、P99 开始陡增的那个并发值就是拐点，"
           "把 ocr.engine.max-in-flight 设成拐点附近（不要设到拐点之后）。")
 
@@ -196,6 +233,8 @@ def main():
     ap.add_argument("--sweep-max", type=int, default=32, help="扫描的最高并发，默认 32")
     ap.add_argument("--respect-rate-limit", action="store_true",
                     help="压测时不按线程分散 X-Api-Key（默认分散，避免 20 QPS 单桶限流干扰）")
+    ap.add_argument("--engine-url", default="http://127.0.0.1:8100",
+                    help="边车地址，用于压测前打印真实引擎状态；传空字符串可跳过")
     args = ap.parse_args()
 
     if not args.file or not os.path.exists(args.file):

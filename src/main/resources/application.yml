@@ -29,9 +29,11 @@ ocr:
     # 主引擎异常时按顺序降级的引擎名（为空表示不降级）
     fallback: []
     # 全局在途识别上限：同步/异步/批量/PDF 逐页 所有入口加起来打到边车的并发。
-    # 取值 ≈ 边车真正能并行推理的数量 = OCR_WORKERS × OCR_INFER_CONCURRENCY，
-    # 不是 CPU 核数（单个推理内部已吃满多线程）。超了只会让每张图一起变慢。
-    max-in-flight: ${OCR_MAX_INFLIGHT:6}
+    # 取值 = 边车真正能并行推理的数量 = OCR_WORKERS × OCR_INFER_CONCURRENCY，
+    # 不是 CPU 核数（单个推理内部已吃满多线程）。
+    # 默认 2 而不是 6：设成比边车槽位多的值，多出来的请求只会在边车里排队，
+    # 排队时间算进调用方延迟（实测 6 路打进 1 槽位时 P50 拖到 122s 并大量超时）。
+    max-in-flight: ${OCR_MAX_INFLIGHT:2}
     # 拿不到槽位最多等多久，超时返回 503 SERVICE_BUSY（而不是排到读超时）
     acquire-timeout-ms: ${OCR_ACQUIRE_TIMEOUT_MS:5000}
     http:
@@ -39,7 +41,9 @@ ocr:
       recognize-path: /v1/ocr
       seal-path: /v1/seal
       connect-timeout-ms: 3000
-      read-timeout-ms: 360000
+      # 单页/单图的读超时。原来是 360000（6 分钟），边车卡住时会把 Tomcat 线程一起占 6 分钟；
+      # 正常一张 6s 以内，180s 足够，也远大于边车的排队上限（OCR_INFER_TIMEOUT=60s）。
+      read-timeout-ms: ${OCR_READ_TIMEOUT_MS:180000}
       api-key: ""
   parallel:
     # PDF 逐页并行线程数；0 表示与 engine.max-in-flight 同值

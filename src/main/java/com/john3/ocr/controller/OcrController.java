@@ -234,6 +234,11 @@ public class OcrController {
         body.put("runningTasks", taskService.runningTasks());
         body.put("engineInFlight", inFlightGuard.inFlight());
         body.put("engineMaxInFlight", inFlightGuard.maxConcurrent());
+        // 累计值：单看 inFlight 永远是 0（health 是另一个请求），
+        // 要看闸门是否真的在起作用得看这三个数
+        body.put("engineCalls", inFlightGuard.totalCalls());
+        body.put("engineQueued", inFlightGuard.totalWaited());
+        body.put("engineRejected", inFlightGuard.totalRejected());
         body.put("time", System.currentTimeMillis());
         return body;
     }

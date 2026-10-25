@@ -129,8 +129,16 @@ public class HttpOcrEngine implements OcrEngine {
             if (detail != null && detail.length() > 300) {
                 detail = detail.substring(0, 300);
             }
+            int status = ex.getStatusCode().value();
+            // 边车的 503 是「推理槽位排队超时」，本质是整机容量不够，和本地闸门满了一样：
+            // 必须原样暴露成 503，让调用方按可重试处理。之前一律折成 ENGINE_ERROR(500)，
+            // 结果压测里只看到 500，误以为是识别出错，实际只是过载。
+            if (status == 503) {
+                throw new OcrException(ErrorCode.SERVICE_BUSY,
+                        "识别引擎繁忙（边车排队超时）: " + detail, ex);
+            }
             throw new OcrException(ErrorCode.ENGINE_ERROR,
-                    "识别引擎 HTTP " + ex.getStatusCode().value() + ": " + detail, ex);
+                    "识别引擎 HTTP " + status + ": " + detail, ex);
         } catch (OcrException ex) {
             throw ex;
         } catch (Exception ex) {

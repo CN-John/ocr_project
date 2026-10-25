@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -38,6 +39,10 @@ public class InFlightGuard {
     private final Semaphore permits;
     private final int maxConcurrent;
     private final long acquireTimeoutMs;
+    /** 累计调用数 / 被拒数。压测和线上排障时靠它区分「没触发闸门」和「一直在被拒」。 */
+    private final AtomicLong calls = new AtomicLong();
+    private final AtomicLong rejected = new AtomicLong();
+    private final AtomicLong waited = new AtomicLong();
 
     public InFlightGuard(OcrProperties properties) {
         int configured = properties.getEngine().getMaxInFlight();
@@ -52,7 +57,11 @@ public class InFlightGuard {
      * {@link ErrorCode#SERVICE_BUSY}。
      */
     public <T> T call(Supplier<T> action) {
+        calls.incrementAndGet();
         boolean acquired;
+        if (permits.availablePermits() == 0) {
+            waited.incrementAndGet();
+        }
         try {
             acquired = permits.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ex) {
@@ -60,6 +69,7 @@ public class InFlightGuard {
             throw new OcrException(ErrorCode.INTERNAL_ERROR, "等待识别槽位时线程被中断");
         }
         if (!acquired) {
+            rejected.incrementAndGet();
             throw new OcrException(ErrorCode.SERVICE_BUSY,
                     "识别并发已达上限 " + maxConcurrent + "（等待 " + acquireTimeoutMs
                             + "ms 仍无空闲槽位），请稍后重试或降低提交速率");
@@ -82,5 +92,20 @@ public class InFlightGuard {
 
     public int idle() {
         return permits.availablePermits();
+    }
+
+    /** 累计进入闸门的调用数。 */
+    public long totalCalls() {
+        return calls.get();
+    }
+
+    /** 累计因排队超时被拒（503）的次数。 */
+    public long totalRejected() {
+        return rejected.get();
+    }
+
+    /** 累计需要排队（进入时已无空闲槽位）的次数。 */
+    public long totalWaited() {
+        return waited.get();
     }
 }
