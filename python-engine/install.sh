@@ -252,18 +252,22 @@ if [ "$DO_SYSTEMD" = "1" ]; then
 
   # 进程数 / 每进程推理线程：systemd 不走 run.sh，得在这里算好写死。
   # 进程数 × 线程数 ≈ 核数，否则多进程各自按满核开线程只会互相抢。
+  # 默认与 run.sh 一致：nproc/2 限 1~16（32 核 → 16 进程 × 2 线程，实测 0.319 张/s，
+  # 比 8×4 的 0.242 高 32%，详见 run.sh 里的扫描数据）。
   UNIT_CPUS="$(nproc 2>/dev/null || echo 4)"
   UNIT_WORKERS="${OCR_WORKERS:-}"
   if [ -z "$UNIT_WORKERS" ]; then
-    UNIT_WORKERS=$(( UNIT_CPUS / 8 ))
+    UNIT_WORKERS=$(( UNIT_CPUS / 2 ))
     if [ "$UNIT_WORKERS" -lt 1 ]; then UNIT_WORKERS=1; fi
-    if [ "$UNIT_WORKERS" -gt 4 ]; then UNIT_WORKERS=4; fi
+    if [ "$UNIT_WORKERS" -gt 16 ]; then UNIT_WORKERS=16; fi
   fi
   UNIT_OMP="${OMP_NUM_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
   if [ "$UNIT_OMP" -lt 1 ]; then UNIT_OMP=1; fi
-  # 推理线程数（真正生效的那个）：与 run.sh 同一套算法，nproc/实例数，限 4~10
+  # 推理线程数（真正生效的那个）：与 run.sh 同一套算法，nproc/实例数，限 1~10。
+  # 下限是 1 不是 4：低线程省算力，多实例提吞吐（thr2 慢 32% 但每张只花 44 线程·秒，
+  # 而 thr4 要 67），详见 run.sh 里那组实测数据。
   UNIT_THR="${OCR_CPU_THREADS:-$(( UNIT_CPUS / UNIT_WORKERS ))}"
-  if [ "$UNIT_THR" -lt 4 ]; then UNIT_THR=4; fi
+  if [ "$UNIT_THR" -lt 1 ]; then UNIT_THR=1; fi
   if [ "$UNIT_THR" -gt 10 ]; then UNIT_THR=10; fi
   UNIT_REC_BATCH="${OCR_REC_BATCH:-1}"
   UNIT_INFER="${OCR_INFER_CONCURRENCY:-1}"

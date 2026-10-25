@@ -854,7 +854,7 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 取值建议：`max-in-flight = 边车进程数 × OCR_INFER_CONCURRENCY`，最多 +1 掩盖预处理空档；
 **不要按 CPU 核数拍，也不要"反正大了不亏"**。设得比边车槽位多，多出来的请求只会在边车里排队，
 排队时间会一分不少地算进调用方延迟——实测 6 路打进 1 个槽位时 P50 从 6s 拖到 122s，
-还伴随大量超时。默认 4 = 边车默认跑 4 个进程（8100~8103），**改边车进程数要同步改这个值**。
+还伴随大量超时。默认 16 = 边车跑 16 个进程（8100~8115），**改边车进程数要同步改这个值**。
 
 ### 10.2 边车侧
 
@@ -868,9 +868,11 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `OCR_WORKERS` | `nproc/8`，限 1~4 | 进程数 = 端口个数。每个进程一份模型（约 1.5~2GB RSS） |
+| `OCR_WORKERS` | `nproc/2`，限 1~16 | 进程数 = 端口个数。每个进程一份模型（约 1.5~2GB RSS） |
 | `OCR_ENGINE_PORT` | 8100 | **起始**端口，第 i 个进程用 `8100+i` |
-| `OMP_NUM_THREADS` | `nproc / OCR_WORKERS` | 每进程推理线程数，保证 进程×线程 ≈ 核数 |
+| `OCR_CPU_THREADS` | `nproc / OCR_WORKERS`，限 1~10 | **真正生效的推理线程数**，paddlex 会用它覆盖 OMP |
+| `OMP_NUM_THREADS` | `nproc / OCR_WORKERS` | 只影响 OpenCV/Pillow 解码等非 Paddle 算子，对推理无效 |
+| `OCR_REC_BATCH` | 1 | 单次送进 rec 模型的行数。批处理按最长行 padding，在这里是负优化 |
 | `OCR_INFER_CONCURRENCY` | 1 | 单进程内同时推理的请求数 |
 | `OCR_INFER_TIMEOUT` | 60 | 排队等推理槽位的最长秒数，超时返回 503 |
 | `OCR_STARTUP_TIMEOUT` | 300 | 每个进程加载完模型的最长秒数（首次下载模型时调大） |
@@ -879,15 +881,17 @@ Java 侧只有一个数字需要调：`ocr.engine.max-in-flight`，它**统一�
 FastAPI 的同步端点跑在 40 线程池里，没有这层闸门时最多 40 个线程会同时进同一个 predictor，
 轻则文字错乱、重则进程崩。想提高吞吐请加进程，不要加这个数。
 
-32 核 / 251GB 的机器：`OCR_WORKERS=4`、`OMP_NUM_THREADS=8`（run.sh 自动算出来的就是这组）。
-**8 核机器自动算出来是 `OCR_WORKERS=1`**——此时并发改造等于没生效，吞吐就是 `1 ÷ 单张耗时`，
-想再快只能换机器、上 GPU 或换小模型，调参数没用。
+32 核 / 251GB 的机器（Xeon Gold 5115，2×16C，无 GPU）：`OCR_WORKERS=16`、
+`OCR_CPU_THREADS=2`（run.sh 自动算出来的就是这组），实测峰值 **0.319 张/s ≈ 27,500 张/天**。
+**8 核机器自动算出来是 `OCR_WORKERS=4`**——吞吐约为 `4 ÷ 单张耗时`，想再快只能换机器、上 GPU
+或换小模型，调参数没用。
 
 Java 侧的 `ocr.engine.http.base-url` 支持逗号分隔，**数量必须与进程数一致**：
 
 ```bash
-export OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
-export OCR_MAX_INFLIGHT=4
+# 32 核定档：16 个端点，端口 8100~8115
+export OCR_ENGINE_HTTP_BASEURL=$(printf 'http://127.0.0.1:%s,' {8100..8115} | sed 's/,$//')
+export OCR_MAX_INFLIGHT=16
 ```
 
 请求按轮询分发；连不上的端点会冷却 15s 并自动跳过（所以多配了地址也不会把请求打死，
@@ -899,8 +903,8 @@ export OCR_MAX_INFLIGHT=4
 不再需要从混流日志里猜。启动总耗时 = N × 单进程加载时间，别 Ctrl+C。
 
 注意多进程的代价：
-- **内存**：每进程一份模型，4 进程约 6~8GB RSS（模型缓存 `~/.paddlex` 共享，不重复下载）；
-- **端口**：占 8100~8103，Java 侧 base-url 漏写一个就等于少一进程的算力，
+- **内存**：每进程一份模型，16 进程约 30GB RSS（模型缓存 `~/.paddlex` 共享，不重复下载）；
+- **端口**：占 8100~8115，Java 侧 base-url 漏写一个就等于少一进程的算力，
   多写一个（边车没起那么多）会白连并刷 WARN；
 - **启动**：串行启动，冷启动时间约为单进程的 N 倍
   （systemd 模板单元的 `TimeoutStartSec=600` 就是给这个留的余量）；
@@ -976,6 +980,38 @@ QPS 不再上涨、P99 开始陡增的那一档就是拐点（上面是 4 → 8 
 - 令牌桶是单实例内存态，多机需要在网关或 Redis 上做；
 - 边车横向扩容目前靠 Java 侧地址列表（轮询 + 15s 冷却跳过），还没有主动健康探测与权重；
   再往上是多机 + Nginx upstream。
+
+### 10.6 定档配置与本机天花板（2026-10，Xeon Gold 5115 / 32 核 / 无 GPU）
+
+**定档：16 进程 × 2 线程，`OCR_MAX_INFLIGHT=16`，单机 0.319 张/s ≈ 27,500 张/天。**
+
+| 项 | 值 | 依据 |
+|---|---|---|
+| 进程 × 线程 | 16 × 2 | 实测 16×2 = 0.319 > 8×4 = 0.242 > 4×4 = 0.169 |
+| 单张延迟 | 约 22s（45 行营业执照） | det 6.18s + rec 15.34s + 其他 0.75s |
+| `OCR_REC_BATCH` | 1 | 批 8 反而要 26.1s（按最长行 padding，短行全是无效算力） |
+| `OCR_ENABLE_MKLDNN` | 0 | 本机开不起来，见下条 |
+| `OCR_REC_MODEL` | 空（medium） | small 有 4 处真字符错（技→鞋、海→上），tiny 连 `MA1G8BPKXG`→`MAlG8BPKXG` |
+
+**0.319 就是本机上限**：32 个物理线程此时已 100% 占满，再加进程只会互相抢核。
+剩下能动的只有一个数量级——让 AVX-512 真正生效，而这必须走 oneDNN 或 ONNX Runtime。
+
+**oneDNN 这条路已封死**（`python-engine/tools/probe_pir0.py` 可复验）。Paddle 3.3.1 上
+`enable_mkldnn=True` 必抛 `ConvertPirAttribute2RuntimeAttribute not support
+[pir::ArrayAttribute<pir::DoubleAttribute>]`，这是 oneDNN kernel 侧没实现该属性转换器：
+
+- `Config.enable_new_ir(False)` —— 报错一字不差（PIR 已是唯一 IR，该开关是空操作）；
+- `Config.enable_new_executor(False)` —— `Not find predictor_id 2 / memory_optimize_pass`，直接崩；
+- `FLAGS_enable_pir_api=0` —— 同上，flag 已删除。
+
+**同样试过并否定的**：`OMP_NUM_THREADS` 对推理无效（被 `set_cpu_math_library_num_threads` 覆盖，
+OMP=1 与 8 都是 13.7s）；限制 rec 输入宽度上限 320 省 28% 但会丢字（证照编号少一位、URL 整段被吞），
+480/560/800 各有差异、640 零差异被判为贴着决策边界运气，故整条路径回退，不留开关。
+
+**要继续扩，只有这三条**：① 加第二台机器——零代码，`OCR_ENGINE_HTTP_BASEURL` 加一组地址即线性翻倍，
+边车改绑内网 IP 并限制来源；② 换更小的 det 模型——det 占 27% 成本且检测错误肉眼可查（行缺失/合并），
+约 +10~15%，需逐行比对；③ Paddle2ONNX 导出 → ONNX Runtime——唯一能让 AVX-512 生效的路，
+但需先确认 `paddle2onnx` 支持 PP-OCRv6，未验证前不算方案。
 
 ## 11. 生产注意事项
 

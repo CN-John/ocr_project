@@ -101,6 +101,7 @@ def _load_once(base, args, api_key):
     files = {"file": args.file}
 
     latencies = []
+    ok_latencies = []   # 只统计 200 的延迟：过载时 503 会瞬间返回，混进去会把 P50 拉低成"变快了"
     codes = {}
     samples = {}   # 状态码 -> 首个失败响应体，用来定位 500 的真实原因
     lock = threading.Lock()
@@ -109,17 +110,22 @@ def _load_once(base, args, api_key):
     def worker(index):
         key = None if args.respect_rate_limit else f"loadtest-{index}"
         local_latencies = []
+        local_ok = []
         local_codes = {}
         local_samples = {}
         while time.time() < deadline:
             started = time.time()
             status, raw = _post_multipart(url, fields, files, api_key=key)
-            local_latencies.append(time.time() - started)
+            elapsed = time.time() - started
+            local_latencies.append(elapsed)
+            if status == 200:
+                local_ok.append(elapsed)
             local_codes[status] = local_codes.get(status, 0) + 1
             if status != 200 and status not in local_samples:
                 local_samples[status] = (raw or "")[:600]
         with lock:
             latencies.extend(local_latencies)
+            ok_latencies.extend(local_ok)
             for code, count in local_codes.items():
                 codes[code] = codes.get(code, 0) + count
             for code, body in local_samples.items():
@@ -135,6 +141,7 @@ def _load_once(base, args, api_key):
     wall = max(0.001, time.time() - started_at)
 
     latencies.sort()
+    ok_latencies.sort()
     total = len(latencies)
     ok = codes.get(200, 0)
     return {
@@ -143,11 +150,18 @@ def _load_once(base, args, api_key):
         "total": total,
         "ok": ok,
         "qps": total / wall,
+        # 成功吞吐才是容量：过载时 total/wall 里大半是 503，会被误读成"吞吐涨了"
+        "ok_qps": ok / wall,
         "min": latencies[0] if latencies else 0.0,
         "p50": _percentile(latencies, 50),
         "p95": _percentile(latencies, 95),
         "p99": _percentile(latencies, 99),
         "max": latencies[-1] if latencies else 0.0,
+        "ok_min": ok_latencies[0] if ok_latencies else 0.0,
+        "ok_p50": _percentile(ok_latencies, 50),
+        "ok_p95": _percentile(ok_latencies, 95),
+        "ok_p99": _percentile(ok_latencies, 99),
+        "ok_max": ok_latencies[-1] if ok_latencies else 0.0,
         "codes": codes,
         "samples": samples,
         "success_rate": (ok / total * 100.0) if total else 0.0,
@@ -158,9 +172,13 @@ def _print_load(result):
     codes = " ".join(f"{code}={count}" for code, count in sorted(result["codes"].items()))
     print(f"\n=== 压测结果 · 并发 {result['concurrency']} · 时长 {result['duration']:.1f}s ===")
     print(f"请求 {result['total']} · 成功 {result['ok']} · 成功率 {result['success_rate']:.1f}%")
-    print(f"QPS {result['qps']:.2f}")
+    print(f"请求率 {result['qps']:.2f}/s（含被拒）· 成功吞吐 {result['ok_qps']:.2f}/s")
     print(f"延迟(秒) min {result['min']:.2f} / P50 {result['p50']:.2f} / "
           f"P95 {result['p95']:.2f} / P99 {result['p99']:.2f} / max {result['max']:.2f}")
+    if result["ok"] and result["ok"] != result["total"]:
+        # 过载档位必看这一行：只有它是"用户真正感知到的识别耗时"
+        print(f"成功请求延迟(秒) min {result['ok_min']:.2f} / P50 {result['ok_p50']:.2f} / "
+              f"P95 {result['ok_p95']:.2f} / P99 {result['ok_p99']:.2f} / max {result['ok_max']:.2f}")
     print(f"状态码 {codes}")
     for code, body in sorted(result["samples"].items()):
         print(f"  --- 失败样本 {code} ---")
@@ -245,10 +263,16 @@ def _run_load(base, args):
             _print_load(result)
             results.append(result)
         print("\n=== 汇总 ===")
-        print(f"{'并发':>6} {'QPS':>8} {'P50':>8} {'P95':>8} {'P99':>8} {'成功率':>8}")
+        # 只看「成功吞吐」和「成功 P50」：过载档位的请求率会被 503 灌高，延迟分位会被 503 拉低，
+        # 两列都容易误读成"又快了"。
+        print(f"{'并发':>6} {'成功QPS':>9} {'成功P50':>9} {'成功P95':>9} {'成功率':>8} {'503率':>8}")
         for result in results:
-            print(f"{result['concurrency']:>6} {result['qps']:>8.2f} {result['p50']:>8.2f} "
-                  f"{result['p95']:>8.2f} {result['p99']:>8.2f} {result['success_rate']:>7.1f}%")
+            rejected = result["codes"].get(503, 0)
+            reject_rate = (rejected / result["total"] * 100.0) if result["total"] else 0.0
+            ok_p50 = result["ok_p50"] if result["ok"] else 0.0
+            ok_p95 = result["ok_p95"] if result["ok"] else 0.0
+            print(f"{result['concurrency']:>6} {result['ok_qps']:>9.2f} {ok_p50:>9.2f} "
+                  f"{ok_p95:>9.2f} {result['success_rate']:>7.1f}% {reject_rate:>7.1f}%")
         return
 
     _print_load(_load_once(base, args, None))

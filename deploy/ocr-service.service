@@ -9,26 +9,28 @@ Requires=ocr-engine@8100.service
 Type=simple
 User=ocr
 Group=ocr
-WorkingDirectory=/opt/ocr
+# 与线上一致：代码与 jar 都在 /app/ocr（曾写过 /opt/ocr，照抄会起不来）
+WorkingDirectory=/app/ocr
 Environment=JAVA_OPTS=-Xms512m -Xmx2g -XX:MaxRAMPercentage=75 -Duser.timezone=Asia/Shanghai
 Environment=SERVER_PORT=8089
 # ERROR 日志文件目录（logback-spring.xml 读 LOG_PATH；app.log 走 journal）
-Environment=LOG_PATH=/opt/ocr/logs
-# 边车地址（跨机部署改这里即可，代码不动）
-# 端口数量必须与实际拉起的边车进程数一致（run.sh 默认 8100~8103），少写一路就白跑一个进程。
-Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
+Environment=LOG_PATH=/app/ocr/logs
+# 边车地址（跨机部署只改这一行，代码不动：逗号分隔 + 轮询 + 15s 冷却跳过）
+# 端口数量必须与实际拉起的边车进程数一致，少写一路就白跑一个进程。
+# 这里是 32 核机器的定档配置：16 进程 × 2 线程（见 python-engine/run.sh 的实测扫描）。
+Environment=OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103,http://127.0.0.1:8104,http://127.0.0.1:8105,http://127.0.0.1:8106,http://127.0.0.1:8107,http://127.0.0.1:8108,http://127.0.0.1:8109,http://127.0.0.1:8110,http://127.0.0.1:8111,http://127.0.0.1:8112,http://127.0.0.1:8113,http://127.0.0.1:8114,http://127.0.0.1:8115
 # 鉴权开关：true 时 /api/** 需带 X-Api-Key
 Environment=OCR_SECURITY_ENABLED=false
 # ---------------------------------------------------------------- 并发
-# 全局在途识别上限，取边车进程数 × 每进程推理并发（4 × 1 = 4），不要多给：
+# 全局在途识别上限 = 边车进程数 × 每进程推理并发（16 × 1 = 16），不要多给：
 # 多给的请求拿不到推理槽位，只会在边车里排队，排队时间一样算进调用方延迟。
 # 抬高它不涨吞吐，只涨 P50。改边车进程数要同步改这里。压测拐点算法见 README §10.3。
-Environment=OCR_MAX_INFLIGHT=4
+Environment=OCR_MAX_INFLIGHT=16
 # 拿不到槽位的等待上限，超时返回 503 而不是排到读超时
 Environment=OCR_ACQUIRE_TIMEOUT_MS=5000
 # 异步任务执行线程数，刻意小于 max-inflight，让同步请求优先
 Environment=OCR_TASK_CONCURRENT=3
-ExecStart=/usr/bin/java $JAVA_OPTS -jar /opt/ocr/ocr-project.jar
+ExecStart=/usr/bin/java $JAVA_OPTS -jar /app/ocr/ocr-project.jar
 SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5

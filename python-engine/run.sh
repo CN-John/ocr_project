@@ -23,12 +23,16 @@
 # 环境变量（不设置则用下列默认值，导出后即生效）：
 #   OCR_ENGINE_HOST=127.0.0.1  监听地址；跨机部署改 0.0.0.0 或内网 IP
 #   OCR_ENGINE_PORT=8100       起始端口；第 i 个进程用 8100+i
-#   OCR_WORKERS=<自动>         进程数，不设置时按 CPU 核数自动取 nproc/8（限 1~4）。
+#   OCR_WORKERS=<自动>         进程数，不设置时按 CPU 核数自动取 nproc/2（限 1~16）。
 #                              每个进程各加载一份模型，内存按倍数增长（约 1.5~2GB/进程）。
 #                              单进程内的 Paddle predictor 不是线程安全的，扩吞吐只能靠进程。
+#                              32 核取 16：实测 16×2 峰值 0.319 张/s，8×4 只有 0.242
+#                              （见下方 OCR_CPU_THREADS 注释里的完整扫描）。
 #   OCR_CPU_THREADS=<自动>     每个进程**真正的推理线程数**（唯一有效的并行开关），
-#                              默认 min(10, max(4, nproc / OCR_WORKERS))。
-#                              实测单请求超过 10 线程不再加速，少于 4 线程明显变慢。
+#                              默认 min(10, nproc / OCR_WORKERS)，下限 1。
+#                              实测单请求超过 10 线程不再加速；线程越少越省算力
+#                              （thr2 22.1s=44 线程·秒，thr4 16.7s=67），吞吐看的是
+#                              槽位 ÷ 每张线程·秒，所以 16×2 比 8×4 更快。
 #   OMP_NUM_THREADS=<自动>     只影响 OpenCV/Pillow 等非 Paddle 算子。**对推理无效**：
 #                              paddlex 会用 set_cpu_math_library_num_threads 覆盖它，
 #                              所以以前只调 OMP 是白调（OMP=1 与 OMP=8 同样 13.7s）。
@@ -57,12 +61,18 @@ _nproc() {
 : "${OCR_ENGINE_PORT:=8100}"
 : "${OCR_LANG:=ch}"
 
-# 进程数：nproc/8，限制在 1~4。每个进程一份模型（约 1.5~2GB），按内存余量可手工覆盖。
+# 进程数：nproc/2，限制在 1~16。每个进程一份模型（约 1.5~2GB），按内存余量可手工覆盖。
+#
+# 为什么默认是「多进程×少线程」而不是「少进程×多线程」：吞吐看的是「线程预算 ÷ 每张耗掉的
+# 线程·秒」，而线程越多每张越费算力 —— 32 核机器上实测（45 行营业执照，同一张图）：
+#   8 进程 × 4 线程 = 0.242 张/s      16 进程 × 2 线程 = 0.319 张/s（≈27,500 张/天）
+# 16×2 的单张延迟确实更长（约 22s vs 17s），但槽位多一倍，总吞吐高 32%。
+# 0.319 已经是本机上限：32 线程全占满、再往上加进程只会互相抢核（实测 16 进程已达 100% CPU）。
 if [ -z "${OCR_WORKERS:-}" ]; then
   _cpus="$(_nproc)"
-  OCR_WORKERS=$(( _cpus / 8 ))
+  OCR_WORKERS=$(( _cpus / 2 ))
   if [ "$OCR_WORKERS" -lt 1 ]; then OCR_WORKERS=1; fi
-  if [ "$OCR_WORKERS" -gt 4 ]; then OCR_WORKERS=4; fi
+  if [ "$OCR_WORKERS" -gt 16 ]; then OCR_WORKERS=16; fi
 fi
 case "$OCR_WORKERS" in
   ''|*[!0-9]*) echo "[错误] OCR_WORKERS 必须是正整数，当前值: $OCR_WORKERS" >&2; exit 1 ;;
@@ -77,10 +87,17 @@ if [ -z "${OMP_NUM_THREADS:-}" ]; then
   if [ "$OMP_NUM_THREADS" -lt 1 ]; then OMP_NUM_THREADS=1; fi
 fi
 # 真正的推理线程数：保证 进程数 × 线程数 ≈ 核数。上限 10 是因为实测单请求超过 10 个线程
-# 不再加速（thr10 与 thr20 都是 13.65s），下限 4 是因为再少会明显变慢（thr4 需 16.67s）。
+# 不再加速（thr10 与 thr20 都是 13.65s）。
+#
+# 下限为什么是 1 而不是 4：实测（45 行营业执照，Xeon Gold 5115 / 32 核）
+#   thr1 32.5s=32 线程·秒   thr2 22.1s=44   thr3 19.1s=57   thr4 16.7s=67
+# 线程越多，单张延迟越低，但每张耗掉的算力越多（线程翻倍只快 18%，算力却翻倍）。
+# 所以「慢但省」的低线程配置在总吞吐上更划算：同样的 32 个线程预算，
+# 4 进程×8 线程只有 4 个槽位，16 进程×2 线程有 16 个槽位。
+# 想提吞吐就传 OCR_WORKERS=16（此时自动算出 2），代价是单张延迟从 16.7s 涨到 22s。
 if [ -z "${OCR_CPU_THREADS:-}" ]; then
   OCR_CPU_THREADS=$(( $(_nproc) / OCR_WORKERS ))
-  if [ "$OCR_CPU_THREADS" -lt 4 ]; then OCR_CPU_THREADS=4; fi
+  if [ "$OCR_CPU_THREADS" -lt 1 ]; then OCR_CPU_THREADS=1; fi
   if [ "$OCR_CPU_THREADS" -gt 10 ]; then OCR_CPU_THREADS=10; fi
 fi
 

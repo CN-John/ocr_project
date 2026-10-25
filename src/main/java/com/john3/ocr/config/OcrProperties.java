@@ -85,8 +85,10 @@ public class OcrProperties {
          * 全局在途识别上限：同步 / 异步 / 批量 / PDF 逐页所有入口加起来，
          * 同时打到边车的请求数不超过该值。取值应接近边车能真正并行推理的数量
          * （进程数 × 每进程推理并发），超过它只会让每张图一起变慢。
+         * 默认 16 = 32 核机器 16 个边车进程 × 1 个推理槽位（与 application.yml 保持一致）；
+         * 小机器上边车进程少，要同步改小，否则多出的请求只是换个地方排队。
          */
-        private int maxInFlight = 6;
+        private int maxInFlight = 16;
         /** 拿不到槽位时最多等多久；超时直接 503，避免把 Tomcat 线程排到读超时。 */
         private long acquireTimeoutMs = 5000;
         private Http http = new Http();

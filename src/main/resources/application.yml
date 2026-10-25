@@ -31,17 +31,19 @@ ocr:
     # 全局在途识别上限：同步/异步/批量/PDF 逐页 所有入口加起来打到边车的并发。
     # 取值 = 边车真正能并行推理的数量 = 边车进程数 × OCR_INFER_CONCURRENCY，
     # 不是 CPU 核数（单个推理内部已吃满多线程）。
-    # 默认 4：边车默认 4 个进程（8100~8103），每进程 1 个推理槽位。改边车进程数要一起改。
-    # 设成比槽位多，多出来的请求只会在边车里排队，排队时间算进调用方延迟
+    # 默认 16：32 核机器的定档配置是边车 16 进程 × 每进程 1 个推理槽位（见 python-engine/run.sh）。
+    # 换到小机器（如 8 核 → 4 进程）要一起改成 4，否则多出来的请求只会在边车里排队。
+    # 设成比槽位多，排队时间会一分不少地算进调用方延迟
     # （实测 6 路打进 1 槽位时 P50 拖到 122s 并大量超时）。
-    max-in-flight: ${OCR_MAX_INFLIGHT:4}
+    max-in-flight: ${OCR_MAX_INFLIGHT:16}
     # 拿不到槽位最多等多久，超时返回 503 SERVICE_BUSY（而不是排到读超时）
     acquire-timeout-ms: ${OCR_ACQUIRE_TIMEOUT_MS:5000}
     http:
       # 支持逗号分隔多个地址：边车跑 N 个进程就是 8100~8100+N-1 这 N 个端口，
       # 请求按轮询分发，某个进程崩了会自动跳过（连接级错误才换端点，HTTP 错误不重试）。
-      # 例：OCR_ENGINE_HTTP_BASEURL=http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103
-      base-url: ${OCR_ENGINE_HTTP_BASEURL:http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103}
+      # 默认只写一个：地址数量必须与进程数一致，写多写少都是故障源，
+      # 所以不猜——`./run.sh start` 结束时会直接打印该配的整行 export（32 核是 8100~8115）。
+      base-url: ${OCR_ENGINE_HTTP_BASEURL:http://127.0.0.1:8100}
       recognize-path: /v1/ocr
       seal-path: /v1/seal
       connect-timeout-ms: 3000
